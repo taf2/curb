@@ -1796,6 +1796,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   ruby_curl_easy *rbce, *newrbce;
 
   FILE *clone_stderr_file = NULL;
+  VALUE clone_opts = Qnil;
 
   rbce = ruby_curl_easy_get_handle(self);
 
@@ -1854,7 +1855,9 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   newrbce->native_active = 0;
 
   if (rbce->opts != Qnil) {
-    newrbce->opts = rb_funcall(rbce->opts, rb_intern("dup"), 0);
+    /* Not reachable through newrbce until it is wrapped below. */
+    clone_opts = rb_funcall(rbce->opts, rb_intern("dup"), 0);
+    newrbce->opts = clone_opts;
   }
 
   /* Set the error buffer on the new curl handle using the new err_buf */
@@ -1876,6 +1879,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   }
 
   VALUE clone = TypedData_Wrap_Struct(cCurlEasy, &ruby_curl_easy_data_type, newrbce);
+  RB_GC_GUARD(clone_opts);
   newrbce->self = clone;
   curl_easy_setopt(newrbce->curl, CURLOPT_PRIVATE, (void*)newrbce);
 

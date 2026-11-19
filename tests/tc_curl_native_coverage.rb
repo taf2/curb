@@ -95,7 +95,13 @@ class TestCurbCurlNativeCoverage < Test::Unit::TestCase
     easy = Curl::Easy.new(TestServlet.url)
     easy.put_data = 'clone-data'
 
-    clone = easy.clone
+    previous_stress = GC.stress
+    begin
+      GC.stress = true
+      clone = easy.clone
+    ensure
+      GC.stress = previous_stress
+    end
     easy.put_data = 'other-data'
 
     clone.perform
