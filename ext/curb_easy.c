@@ -11,6 +11,7 @@
 #include "curb_multi.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -6461,12 +6462,13 @@ static VALUE ruby_curl_easy_inspect(VALUE self) {
 
 struct curl_string_result {
   char *data;
-  long length;
+  size_t length;
 };
 
 static VALUE curl_string_result_body(VALUE argp) {
   struct curl_string_result *args = (struct curl_string_result *)argp;
-  return rb_str_new(args->data, args->length);
+  if (args->length > LONG_MAX) rb_raise(rb_eRangeError, "URL conversion result is too large for a Ruby String");
+  return rb_str_new(args->data, (long)args->length);
 }
 
 static VALUE curl_string_result_free(VALUE argp) {
@@ -6475,10 +6477,23 @@ static VALUE curl_string_result_free(VALUE argp) {
   return Qnil;
 }
 
-static VALUE curl_string_result_to_ruby(char *data, long length) {
+static VALUE curl_string_result_to_ruby(char *data, size_t length) {
   struct curl_string_result args = { data, length };
   return rb_ensure(curl_string_result_body, (VALUE)&args,
                    curl_string_result_free, (VALUE)&args);
+}
+
+VALUE curb_escape_string(CURL *curl, VALUE str, VALUE error_class, const char *error_message) {
+  int length = RSTRING_LENINT(str);
+  char *result;
+  if (!length) return rb_str_new("", 0);
+#ifdef HAVE_CURL_EASY_ESCAPE
+  result = curl_easy_escape(curl, RSTRING_PTR(str), length);
+#else
+  result = curl_escape(RSTRING_PTR(str), length);
+#endif
+  if (!result) rb_raise(error_class, "%s", error_message);
+  return curl_string_result_to_ruby(result, strlen(result));
 }
 
 /*
@@ -6492,7 +6507,6 @@ static VALUE curl_string_result_to_ruby(char *data, long length) {
  */
 static VALUE ruby_curl_easy_escape(VALUE self, VALUE svalue) {
   ruby_curl_easy *rbce;
-  char *result;
   VALUE str = svalue;
 
   rbce = ruby_curl_easy_get_handle(self);
@@ -6501,14 +6515,7 @@ static VALUE ruby_curl_easy_escape(VALUE self, VALUE svalue) {
    * String, even if the object's to_s misbehaves and returns a non-String. */
   if( rb_type(str) != T_STRING ) { str = rb_obj_as_string(str); }
 
-#if (LIBCURL_VERSION_NUM >= 0x070f04)
-  result = (char*)curl_easy_escape(rbce->curl, StringValuePtr(str), (int)RSTRING_LEN(str));
-#else
-  result = (char*)curl_escape(StringValuePtr(str), (int)RSTRING_LEN(str));
-#endif
-
-  if (!result) rb_raise(eCurlErrError, "Failed to URL-encode string");
-  return curl_string_result_to_ruby(result, (long)strlen(result));
+  return curb_escape_string(rbce->curl, str, eCurlErrError, "Failed to URL-encode string");
 }
 
 /*
@@ -6521,27 +6528,30 @@ static VALUE ruby_curl_easy_escape(VALUE self, VALUE svalue) {
  */
 static VALUE ruby_curl_easy_unescape(VALUE self, VALUE str) {
   ruby_curl_easy *rbce;
+  int length;
+#if (LIBCURL_VERSION_NUM >= 0x070f04)
   int rlen;
+#endif
   char *result;
 
   rbce = ruby_curl_easy_get_handle(self);
 
-  /* Coerce as its own statement before use below - StringValuePtr and
-   * RSTRING_LEN are sibling args to the same call and C does not guarantee
-   * left-to-right evaluation order between them. */
   StringValue(str);
+  length = RSTRING_LENINT(str);
+  if (!length) return rb_str_new("", 0);
 
 #if (LIBCURL_VERSION_NUM >= 0x070f04)
-  result = (char*)curl_easy_unescape(rbce->curl, StringValuePtr(str), (int)RSTRING_LEN(str), &rlen);
+  result = curl_easy_unescape(rbce->curl, RSTRING_PTR(str), length, &rlen);
 #else
-  result = (char*)curl_unescape(StringValuePtr(str), (int)RSTRING_LEN(str));
+  result = curl_unescape(RSTRING_PTR(str), length);
 #endif
 
   if (!result) rb_raise(eCurlErrError, "Failed to URL-decode string");
 #if (LIBCURL_VERSION_NUM < 0x070f04)
-  rlen = (int)strlen(result);
-#endif
+  return curl_string_result_to_ruby(result, strlen(result));
+#else
   return curl_string_result_to_ruby(result, rlen);
+#endif
 }
 
 

@@ -431,6 +431,28 @@ static VALUE ruby_curl_postfield_content_proc_set(int argc, VALUE *argv, VALUE s
   CURB_HANDLER_PROC_SETTER(ruby_curl_postfield, content_proc);
 }
 
+struct postfield_encode_args {
+  CURL *curl;
+  VALUE name;
+  VALUE content;
+};
+
+static VALUE postfield_encode(VALUE arg) {
+  struct postfield_encode_args *args = (struct postfield_encode_args *)arg;
+  VALUE result = curb_escape_string(args->curl, args->name, eCurlErrInvalidPostField, "Failed to url-encode name");
+  VALUE content = curb_escape_string(args->curl, args->content, eCurlErrInvalidPostField, "Failed to url-encode content");
+  rb_str_cat(result, "=", 1);
+  return rb_str_concat(result, content);
+}
+
+#ifdef HAVE_CURL_EASY_ESCAPE
+static VALUE postfield_encode_cleanup(VALUE arg) {
+  struct postfield_encode_args *args = (struct postfield_encode_args *)arg;
+  curl_easy_cleanup(args->curl);
+  return Qnil;
+}
+#endif
+
 /*
  * call-seq:
  *   field.to_str                                     => "name=value"
@@ -444,12 +466,7 @@ static VALUE ruby_curl_postfield_content_proc_set(int argc, VALUE *argv, VALUE s
  */
 static VALUE ruby_curl_postfield_to_str(VALUE self) {
   ruby_curl_postfield *rbcpf;
-  VALUE result = Qnil;
   VALUE name = Qnil;
-  char *tmpchrs;
-#ifdef HAVE_CURL_EASY_ESCAPE
-  CURL *curl_handle = NULL;
-#endif
 
   TypedData_Get_Struct(self, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
 
@@ -500,52 +517,16 @@ static VALUE ruby_curl_postfield_to_str(VALUE self) {
   /* Force content to UTF-8 before escaping */
   VALUE content_utf8 = rb_str_export_to_enc(tmpcontent, rb_utf8_encoding());
 
+  struct postfield_encode_args args = { NULL, name_utf8, content_utf8 };
 #ifdef HAVE_CURL_EASY_ESCAPE
-  curl_handle = curl_easy_init();
-  if (!curl_handle) {
+  args.curl = curl_easy_init();
+  if (!args.curl) {
     rb_raise(eCurlErrInvalidPostField, "Failed to initialize curl handle for escaping");
   }
-  tmpchrs = curl_easy_escape(curl_handle, StringValuePtr(name_utf8), (int)RSTRING_LEN(name_utf8));
-  if (!tmpchrs) {
-    curl_easy_cleanup(curl_handle);
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode name");
-  }
+  return rb_ensure(postfield_encode, (VALUE)&args, postfield_encode_cleanup, (VALUE)&args);
 #else
-  tmpchrs = curl_escape(StringValuePtr(name_utf8), (int)RSTRING_LEN(name_utf8));
-  if (!tmpchrs) {
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode name");
-  }
+  return postfield_encode((VALUE)&args);
 #endif
-
-  VALUE escd_name = rb_str_new2(tmpchrs);
-  curl_free(tmpchrs);
-
-#ifdef HAVE_CURL_EASY_ESCAPE
-  tmpchrs = curl_easy_escape(curl_handle, StringValuePtr(content_utf8), (int)RSTRING_LEN(content_utf8));
-  if (!tmpchrs) {
-    curl_easy_cleanup(curl_handle);
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode content");
-  }
-#else
-  tmpchrs = curl_escape(StringValuePtr(content_utf8), (int)RSTRING_LEN(content_utf8));
-  if (!tmpchrs) {
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode content");
-  }
-#endif
-
-  VALUE escd_content = rb_str_new2(tmpchrs);
-#ifdef HAVE_CURL_EASY_ESCAPE
-  curl_free(tmpchrs);
-  curl_easy_cleanup(curl_handle);
-#else
-  curl_free(tmpchrs);
-#endif
-
-  result = escd_name;
-  rb_str_cat(result, "=", 1);
-  rb_str_concat(result, escd_content);
-
-  return result;
 }
 
 

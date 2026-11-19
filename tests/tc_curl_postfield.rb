@@ -131,6 +131,11 @@ class TestCurbCurlPostfield < Test::Unit::TestCase
     assert_equal "foo=bar%20ton", pf.to_s
   end
 
+  def test_to_s_encodes_names_and_values_by_byte
+    assert_equal "=", Curl::PostField.content("", "").to_s
+    assert_equal "%C3%A9%00=%00%2B", Curl::PostField.content("é\0", "\0+").to_s
+  end
+
   def test_to_s_03
     pf = Curl::PostField.content('foo') { |field| field.name.upcase + "BAR" }
     assert_equal "foo=FOOBAR", pf.to_s

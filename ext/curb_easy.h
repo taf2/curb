@@ -136,6 +136,7 @@ extern const rb_data_type_t ruby_curl_easy_data_type;
 
 ruby_curl_easy *ruby_curl_easy_get_handle(VALUE self);
 void ruby_curl_easy_check_access(ruby_curl_easy *rbce);
+VALUE curb_escape_string(CURL *curl, VALUE str, VALUE error_class, const char *error_message);
 
 VALUE ruby_curl_easy_setup(ruby_curl_easy *rbce);
 VALUE ruby_curl_easy_cleanup(VALUE self, ruby_curl_easy *rbce);

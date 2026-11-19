@@ -779,6 +779,7 @@ class TestCurbCurlEasy < Test::Unit::TestCase
 
   def test_escape
     c = Curl::Easy.new
+    assert_equal "", c.escape("")
     
     assert_equal "one%20two", c.escape('one two')
     assert_equal "one%00two%20three", c.escape("one\000two three")    
@@ -786,6 +787,7 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   
   def test_unescape
     c = Curl::Easy.new
+    assert_equal "", c.unescape("")
     
     assert_equal "one two", c.unescape('one%20two')
     
@@ -793,6 +795,19 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     if Curl::VERNUM >= 0x070f04
       assert_equal "one\000two three", c.unescape("one%00two%20three")
     end
+  end
+
+  def test_url_conversion_rejects_lengths_larger_than_libcurl_int
+    int_size = [0].pack('i!').bytesize
+    omit('Ruby string lengths fit in int on this platform') if [0].pack('l!').bytesize <= int_size
+    omit('set CURB_LARGE_STRING_TESTS=1 to allocate an INT_MAX + 1 byte string') unless ENV['CURB_LARGE_STRING_TESTS'] == '1'
+
+    oversized = "a" * (1 << (int_size * 8 - 1))
+    easy = Curl::Easy.new
+    assert_raise(RangeError) { easy.escape(oversized) }
+    assert_raise(RangeError) { easy.unescape(oversized) }
+    assert_raise(RangeError) { Curl::PostField.content(oversized, "v").to_s }
+    assert_raise(RangeError) { Curl::PostField.content("k", oversized).to_s }
   end
 
   def test_escape_with_non_string_to_s_result_does_not_crash
