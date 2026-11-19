@@ -403,7 +403,7 @@ static char *curb_normalize_host_value_impl(const char *value, int raise_errors)
   }
 
   for (scan = start; scan < authority_end; scan++) {
-    if (*scan == ':') colon_count++;
+    if (*scan == ':' && ++colon_count == 2) break;
   }
 
   if (colon_count <= 1) {
