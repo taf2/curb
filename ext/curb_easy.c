@@ -1672,15 +1672,21 @@ static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
  */
 static VALUE ruby_curl_easy_allocate(VALUE klass) {
   ruby_curl_easy *rbce;
-  rbce = ALLOC(ruby_curl_easy);
-  if (!rbce) {
-    rb_raise(rb_eNoMemError, "Failed to allocate memory for Curl::Easy");
-  }
-  rbce->curl = NULL;
+  /* Wrap a zeroed struct before ruby_curl_easy_zero allocates the opts hash:
+   * the hash is only reachable by the GC once a Ruby object owns the struct.
+   * Zeroed native pointers also keep the free function safe if that
+   * allocation raises. */
+  VALUE self = TypedData_Make_Struct(klass, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
   rbce->opts  = Qnil;
   rbce->multi = Qnil;
+  rbce->self = Qnil;
+  rbce->callback_error = Qnil;
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  rbce->borrowed_post_body = Qnil;
+#endif
   ruby_curl_easy_zero(rbce);
-  return TypedData_Wrap_Struct(klass, &ruby_curl_easy_data_type, rbce);
+  RB_GC_GUARD(self);
+  return self;
 }
 
 /*

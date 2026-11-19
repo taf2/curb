@@ -52,6 +52,30 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_match(/^# DO NOT REMOVE THIS COMMENT/, easy.body_str)
   end
 
+  def test_options_survive_gc_between_allocation_and_initialization
+    subclass = Class.new(Curl::Easy) do
+      attr_reader :initial_options
+
+      def initialize(url)
+        @initial_options = [self.url, proxy_url]
+        super
+      end
+    end
+
+    previous_stress = GC.stress
+    begin
+      GC.stress = true
+      allocated = Curl::Easy.allocate
+      initialized = subclass.new($TEST_URL)
+    ensure
+      GC.stress = previous_stress
+    end
+
+    assert_nil allocated.url
+    assert_equal [nil, nil], initialized.initial_options
+    assert_equal $TEST_URL, initialized.url
+  end
+
   def test_connection_info_before_perform
     easy = Curl::Easy.new
     CONNECTION_INFO_METHODS.each do |method|
