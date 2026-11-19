@@ -443,6 +443,7 @@ static VALUE curb_normalize_host_list(VALUE hosts) {
     VALUE item = rb_ary_entry(list, i);
     VALUE host_value = rb_obj_as_string(item);
     char *host = curb_normalize_host_value(StringValueCStr(host_value));
+    RB_GC_GUARD(host_value);
     VALUE normalized_host = rb_str_new_cstr(host);
 
     if (!curb_array_includes_string(normalized, normalized_host)) {
@@ -494,6 +495,7 @@ static void curb_prepare_network_allowed_hosts(ruby_curl_easy *rbce) {
   for (i = 0; i < count; i++) {
     VALUE host = rb_ary_entry(hosts, i);
     rules[i] = curb_strdup_cstr(StringValueCStr(host));
+    RB_GC_GUARD(host);
   }
 
   rbce->network_allowed_hosts = rules;
@@ -532,6 +534,7 @@ static void curb_prepare_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
   for (i = 0; i < count; i++) {
     VALUE cidr = rb_ary_entry(cidrs, i);
     curb_parse_cidr_rule(StringValueCStr(cidr), &rules[i]);
+    RB_GC_GUARD(cidr);
   }
 
   rbce->network_allowed_cidr_rules = rules;
