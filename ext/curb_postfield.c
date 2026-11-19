@@ -179,10 +179,6 @@ static void curl_postfield_mark(void *ptr) {
   }
 }
 
-static void curl_postfield_free(void *ptr) {
-  if (ptr) free(ptr);
-}
-
 static size_t curl_postfield_memsize(const void *ptr) {
   (void)ptr;
   return sizeof(ruby_curl_postfield);
@@ -192,7 +188,7 @@ const rb_data_type_t ruby_curl_postfield_data_type = {
   "Curl::PostField",
   {
     curl_postfield_mark,
-    curl_postfield_free,
+    RUBY_TYPED_DEFAULT_FREE,
     curl_postfield_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
     NULL, /* compact */

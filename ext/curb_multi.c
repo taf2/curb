@@ -557,7 +557,7 @@ static void curl_multi_free(void *ptr) {
     rbcm->handle = NULL;
   }
 
-  free(rbcm);
+  xfree(rbcm);
 }
 
 static size_t curl_multi_memsize(const void *ptr) {

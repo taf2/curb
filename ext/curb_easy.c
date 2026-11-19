@@ -1509,7 +1509,7 @@ static void curl_easy_free(void *ptr) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)ptr;
   if (rbce) {
     ruby_curl_easy_free(rbce);
-    free(rbce);
+    xfree(rbce);
   }
 }
 

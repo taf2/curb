@@ -15,10 +15,6 @@ static void curl_upload_mark(void *ptr) {
   if (rbcu && rbcu->stream && !NIL_P(rbcu->stream)) rb_gc_mark(rbcu->stream);
 }
 
-static void curl_upload_free(void *ptr) {
-  if (ptr) free(ptr);
-}
-
 static size_t curl_upload_memsize(const void *ptr) {
   (void)ptr;
   return sizeof(ruby_curl_upload);
@@ -28,7 +24,7 @@ const rb_data_type_t ruby_curl_upload_data_type = {
   "Curl::Upload",
   {
     curl_upload_mark,
-    curl_upload_free,
+    RUBY_TYPED_DEFAULT_FREE,
     curl_upload_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
     NULL, /* compact */
