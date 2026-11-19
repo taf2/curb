@@ -1304,6 +1304,9 @@ static void curl_easy_mark(void *ptr) {
     if (!NIL_P(rbce->opts)) { rb_gc_mark(rbce->opts); }
     if (!NIL_P(rbce->multi)) { rb_gc_mark(rbce->multi); }
     if (!NIL_P(rbce->callback_error)) { rb_gc_mark(rbce->callback_error); }
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+    rb_gc_mark(rbce->borrowed_post_body);
+#endif
   }
 }
 
@@ -1586,6 +1589,9 @@ static ruby_curl_easy *ruby_curl_easy_get_idle_handle(VALUE self) {
 
 static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
   rbce->opts = rb_hash_new();
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  rbce->borrowed_post_body = Qnil;
+#endif
 
   memset(rbce->err_buf, 0, CURL_ERROR_SIZE);
   memset(rbce->unsafe_destination_error, 0, CURL_ERROR_SIZE);
@@ -2300,6 +2306,14 @@ struct post_body_set_args {
   int force_http_get_on_nil;
 };
 
+static void clear_postfields(ruby_curl_easy *rbce) {
+  curl_easy_setopt(rbce->curl, CURLOPT_POSTFIELDS, NULL);
+  curl_easy_setopt(rbce->curl, CURLOPT_POSTFIELDSIZE, 0L);
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  rbce->borrowed_post_body = Qnil;
+#endif
+}
+
 static VALUE ruby_curl_easy_post_body_set_with_mode_body(VALUE argp) {
   struct post_body_set_args *args = (struct post_body_set_args *)argp;
   VALUE self = args->self;
@@ -2310,17 +2324,16 @@ static VALUE ruby_curl_easy_post_body_set_with_mode_body(VALUE argp) {
 
   VALUE body_str;
   VALUE retained_body_str;
-  char *data;
-  long len;
+  VALUE transfer_body;
+  CURLcode result;
 
   rbce = ruby_curl_easy_get_idle_handle(self);
 
   curl = rbce->curl;
 
   if ( post_body == Qnil ) {
+    clear_postfields(rbce);
     rb_easy_del("postdata_buffer");
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0);
     if (force_http_get_on_nil) {
       curl_easy_setopt(curl, CURLOPT_HTTPGET, 1);
     }
@@ -2338,30 +2351,31 @@ static VALUE ruby_curl_easy_post_body_set_with_mode_body(VALUE argp) {
 
     StringValue(body_str);
 
-    // Store the string, since it has to hang around for the duration of the
-    // request.  See CURLOPT_POSTFIELDS in the libcurl docs.
-#ifdef HAVE_CURLOPT_COPYPOSTFIELDS
-    /*
-     * libcurl copies the bytes immediately for COPYPOSTFIELDS, so retain a
-     * matching Ruby snapshot for post_body instead of the caller's mutable
-     * source string.
-     */
     retained_body_str = rb_str_dup(body_str);
+#ifdef HAVE_CURLOPT_COPYPOSTFIELDS
+    transfer_body = retained_body_str;
 #else
-    retained_body_str = body_str;
+    /* libcurl borrows this pointer. Neither the source nor the mutable
+     * post_body getter can own the bytes. Pin the private copy in mark. */
+    transfer_body = rb_str_tmp_new(RSTRING_LEN(retained_body_str));
+    memcpy(RSTRING_PTR(transfer_body), RSTRING_PTR(retained_body_str), RSTRING_LEN(transfer_body));
 #endif
-    data = StringValuePtr(retained_body_str);
-    len = RSTRING_LEN(retained_body_str);
     rb_easy_set("postdata_buffer", retained_body_str);
 
-    curl_easy_setopt(curl, CURLOPT_POST, 1);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, len);
+    result = curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, RSTRING_LEN(transfer_body));
+    if (result == CURLE_OK) {
 #ifdef HAVE_CURLOPT_COPYPOSTFIELDS
-    curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, data);
+      result = curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, RSTRING_PTR(transfer_body));
 #else
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data);
+      result = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, RSTRING_PTR(transfer_body));
+      rbce->borrowed_post_body = transfer_body;
 #endif
-
+    }
+    if (result != CURLE_OK) {
+      clear_postfields(rbce);
+      rb_easy_del("postdata_buffer");
+      raise_curl_easy_error_exception(result);
+    }
     return post_body;
   }
 
@@ -2479,8 +2493,7 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
 
   curl_easy_setopt(curl, CURLOPT_NOBODY, 0);
   curl_easy_setopt(curl, CURLOPT_POST, 0);
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0);
+  clear_postfields(rbce);
   curl_easy_setopt(curl, CURLOPT_UPLOAD, 1);
   curl_easy_setopt(curl, CURLOPT_READFUNCTION, (curl_read_callback)read_data_handler);
 #ifdef HAVE_CURLOPT_SEEKFUNCTION
@@ -4777,8 +4790,7 @@ static VALUE perform_with_request_restore_ensure(VALUE argp) {
     }
     if (args->clear_postfields) {
       curl_easy_setopt(args->curl, CURLOPT_POST, 0L);
-      curl_easy_setopt(args->curl, CURLOPT_POSTFIELDS, NULL);
-      curl_easy_setopt(args->curl, CURLOPT_POSTFIELDSIZE, 0L);
+      clear_postfields(args->rbce);
       curl_easy_setopt(args->curl, CURLOPT_HTTPGET, 1L);
       if (args->rbce && !NIL_P(args->rbce->opts)) {
         rb_hash_delete(args->rbce->opts, rb_easy_hkey("postdata_buffer"));

@@ -1535,8 +1535,6 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   end
 
   def test_post_body_preserves_assigned_snapshot_when_original_string_is_mutated
-    omit('CURLOPT_COPYPOSTFIELDS is not available in this build') unless Curl.const_defined?(:CURLOPT_COPYPOSTFIELDS)
-
     curl = Curl::Easy.new(TestServlet.url)
     post_body = String.new('alpha=1')
     curl.post_body = post_body
@@ -1566,8 +1564,6 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   end
 
   def test_setopt_postfields_preserves_assigned_snapshot_when_original_string_is_mutated
-    omit('CURLOPT_COPYPOSTFIELDS is not available in this build') unless Curl.const_defined?(:CURLOPT_COPYPOSTFIELDS)
-
     curl = Curl::Easy.new(TestServlet.url)
     post_body = String.new('alpha=1')
     curl.set(Curl::CURLOPT_POSTFIELDS, post_body)
@@ -1581,6 +1577,18 @@ class TestCurbCurlEasy < Test::Unit::TestCase
 
     assert_equal "POST\nalpha=1", curl.body_str
     assert_equal 'alpha=1', curl.post_body
+  end
+
+  def test_cloned_handle_retains_binary_post_body_after_original_is_reset
+    original = Curl::Easy.new(TestServlet.url)
+    original.post_body = "a\0b"
+    copy = original.dup
+    original.reset
+    copy.post_body.replace("new value")
+    GC.compact if GC.respond_to?(:compact)
+
+    copy.perform
+    assert_equal "POST\na\0b", copy.body_str
   end
 
   def test_setopt_postfields_nil_preserves_post_request

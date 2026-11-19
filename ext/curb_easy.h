@@ -56,6 +56,9 @@ typedef struct {
   VALUE opts; /* rather then allocate everything we might need to store, allocate a Hash and only store objects we actually use... */
   VALUE multi; /* keep a multi handle alive for each easy handle not being used by a multi handle.  This improves easy performance when not within a multi context */
   VALUE callback_error; /* preserves body/header callback exceptions without mutating the Ruby object */
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  VALUE borrowed_post_body; /* private, pinned storage for CURLOPT_POSTFIELDS, shared by duphandle */
+#endif
 
   /* Other opts */
   unsigned short local_port;       // 0 is no port
