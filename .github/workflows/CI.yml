@@ -5,6 +5,10 @@ on:
     branches:
       - master
   pull_request:
+  schedule:
+    # Weekly check to catch upstream libcurl RC/master changes proactively
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
 
 jobs:
   build:
@@ -95,6 +99,186 @@ jobs:
       - name: Run tests (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 35
+        env:
+          TESTOPTS: --verbose
+        run: bundle exec rake
+
+  libcurl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-22.04 system libcurl (7.x)
+            os: ubuntu-22.04
+            ruby: '4.0'
+            libcurl: system
+          - label: ubuntu-24.04 system libcurl (8.5.x)
+            os: ubuntu-24.04
+            ruby: '4.0'
+            libcurl: system
+          - label: libcurl latest release/rc
+            os: ubuntu-latest
+            ruby: '4.0'
+            libcurl: latest-rc
+          - label: libcurl master
+            os: ubuntu-latest
+            ruby: '4.0'
+            libcurl: master
+            continue_on_error: true
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.label }} (Ruby ${{ matrix.ruby }})
+    continue-on-error: ${{ matrix.continue_on_error || false }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+
+      - name: Install system libcurl (Linux)
+        if: matrix.libcurl == 'system'
+        timeout-minutes: 20
+        run: |
+          retry() {
+            local max_attempts=3
+            local attempt=1
+
+            until "$@"; do
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return 1
+              fi
+
+              attempt=$((attempt + 1))
+              sleep 10
+            done
+          }
+
+          retry timeout 420s sudo apt-get -o Acquire::Retries=3 -o Dpkg::Lock::Timeout=120 update
+          retry timeout 420s sudo apt-get -o Dpkg::Lock::Timeout=120 install \
+            -y --no-install-recommends \
+            libcurl4-openssl-dev
+
+      - name: Resolve libcurl ref
+        id: curl_ref
+        if: matrix.libcurl != 'system'
+        run: |
+          os_version=$(. /etc/os-release && printf '%s' "$VERSION_ID")
+          echo "os_version=$os_version" >> "$GITHUB_OUTPUT"
+          ruby -e '
+            mode = ARGV.fetch(0)
+            repo = "https://github.com/curl/curl.git"
+            if mode == "master"
+              out = `git ls-remote #{repo} refs/heads/master`
+              abort "git ls-remote failed" unless $?.success? && !out.strip.empty?
+              sha = out.strip.split("\t", 2).first
+              ref = "master"
+            elsif mode == "latest-rc"
+              out = `git ls-remote --tags --refs #{repo} "refs/tags/curl-*" "refs/tags/rc-*"`
+              abort "git ls-remote failed" unless $?.success?
+              candidates = out.lines.filter_map do |line|
+                sha, full_ref = line.strip.split("\t", 2)
+                tag = full_ref.sub(%r{\Arefs/tags/}, "")
+                case tag
+                when /\Acurl-(\d+)_(\d+)_(\d+)\z/
+                  [[$1.to_i, $2.to_i, $3.to_i, 1, 0], tag, sha]
+                when /\Arc-(\d+)_(\d+)_(\d+)-(\d+)\z/
+                  [[$1.to_i, $2.to_i, $3.to_i, 0, $4.to_i], tag, sha]
+                end
+              end
+              best = candidates.max_by(&:first) or abort "No curl release/rc tags found"
+              _, ref, sha = best
+            else
+              out = `git ls-remote --tags --refs #{repo} "refs/tags/#{mode}"`
+              abort "git ls-remote failed for #{mode}" unless $?.success? && !out.strip.empty?
+              sha = out.strip.split("\t", 2).first
+              ref = mode
+            end
+            puts "Resolved libcurl #{mode} -> #{ref} (#{sha})"
+            File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |f|
+              f.puts "ref=#{ref}"
+              f.puts "sha=#{sha}"
+            end
+          ' "${{ matrix.libcurl }}"
+
+      - name: Cache built libcurl
+        id: curl_cache
+        if: matrix.libcurl != 'system'
+        uses: actions/cache@v4
+        with:
+          path: ~/libcurl
+          key: libcurl-ubuntu-${{ steps.curl_ref.outputs.os_version }}-${{ runner.arch }}-${{ steps.curl_ref.outputs.sha }}-v1
+
+      - name: Build libcurl from source
+        if: matrix.libcurl != 'system' && steps.curl_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        env:
+          CURL_REF: ${{ steps.curl_ref.outputs.ref }}
+        run: |
+          retry() {
+            local max_attempts=3
+            local attempt=1
+
+            until "$@"; do
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return 1
+              fi
+
+              attempt=$((attempt + 1))
+              sleep 10
+            done
+          }
+
+          retry timeout 420s sudo apt-get -o Acquire::Retries=3 -o Dpkg::Lock::Timeout=120 update
+          retry timeout 420s sudo apt-get -o Dpkg::Lock::Timeout=120 install \
+            -y --no-install-recommends \
+            autoconf automake libtool pkg-config libssl-dev zlib1g-dev libpsl-dev
+
+          src_dir="${RUNNER_TEMP}/curl-src"
+          rm -rf "$src_dir" "$HOME/libcurl"
+          git clone --depth 1 --branch "$CURL_REF" https://github.com/curl/curl.git "$src_dir"
+          cd "$src_dir"
+          autoreconf -fi
+          ./configure \
+            --prefix="$HOME/libcurl" \
+            --with-openssl \
+            --with-zlib \
+            --with-libpsl \
+            --disable-ldap \
+            --disable-ldaps \
+            --disable-manual \
+            --disable-docs \
+            --without-libidn2 \
+            --without-brotli \
+            --without-zstd \
+            --without-nghttp2
+          make -j"$(nproc)"
+          make install
+          rm -rf "$src_dir"
+
+      - name: Configure built libcurl environment
+        if: matrix.libcurl != 'system'
+        run: |
+          echo "$HOME/libcurl/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$HOME/libcurl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$HOME/libcurl/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          expected_version=$("$HOME/libcurl/bin/curl-config" --version | awk '{print $2}')
+          echo "EXPECTED_LIBCURL_VERSION=$expected_version" >> "$GITHUB_ENV"
+
+      - name: Compile and verify libcurl version
+        run: |
+          bundle exec rake compile
+          ruby -Ilib -Iext -rcurb -e '
+            puts "Curl::CURL_VERSION=#{Curl::CURL_VERSION}"
+            puts "Curl::CURL_LONG_VERSION=#{Curl::CURL_LONG_VERSION}"
+            expected = ENV["EXPECTED_LIBCURL_VERSION"]
+            if expected && !expected.empty? && Curl::CURL_VERSION != expected
+              abort "Expected libcurl #{expected}, got #{Curl::CURL_VERSION}"
+            end
+          '
+
+      - name: Run tests
+        timeout-minutes: 20
         env:
           TESTOPTS: --verbose
         run: bundle exec rake
