@@ -12,8 +12,17 @@ VALUE cCurlUpload;
 
 static void curl_upload_mark(void *ptr) {
   ruby_curl_upload *rbcu = (ruby_curl_upload *)ptr;
-  if (rbcu && rbcu->stream && !NIL_P(rbcu->stream)) rb_gc_mark(rbcu->stream);
+  if (rbcu && rbcu->stream && !NIL_P(rbcu->stream)) CURB_GC_MARK_MOVABLE(rbcu->stream);
 }
+
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_upload_compact(void *ptr) {
+  ruby_curl_upload *rbcu = (ruby_curl_upload *)ptr;
+  if (rbcu && !NIL_P(rbcu->stream)) {
+    rbcu->stream = CURB_GC_LOCATION(rbcu->stream);
+  }
+}
+#endif
 
 static size_t curl_upload_memsize(const void *ptr) {
   (void)ptr;
@@ -27,12 +36,16 @@ const rb_data_type_t ruby_curl_upload_data_type = {
     RUBY_TYPED_DEFAULT_FREE,
     curl_upload_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
+#  ifdef HAVE_RB_GC_LOCATION
+    curl_upload_compact,
+#  else
     NULL, /* compact */
+#  endif
 #endif
   },
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
   NULL, NULL, /* parent, data */
-  RUBY_TYPED_FREE_IMMEDIATELY
+  RUBY_TYPED_FREE_IMMEDIATELY | CURB_TYPED_WB_PROTECTED
 #endif
 };
 
@@ -42,13 +55,10 @@ const rb_data_type_t ruby_curl_upload_data_type = {
  */
 VALUE ruby_curl_upload_new(VALUE klass) {
   VALUE upload;
-  ruby_curl_upload *rbcu = ALLOC(ruby_curl_upload);
-  if (!rbcu) {
-    rb_raise(rb_eNoMemError, "Failed to allocate memory for Curl::Upload");
-  }
+  ruby_curl_upload *rbcu;
+  upload = TypedData_Make_Struct(klass, ruby_curl_upload, &ruby_curl_upload_data_type, rbcu);
   rbcu->stream = Qnil;
   rbcu->offset = 0;
-  upload = TypedData_Wrap_Struct(klass, &ruby_curl_upload_data_type, rbcu);
   return upload;
 }
 
@@ -59,7 +69,7 @@ VALUE ruby_curl_upload_new(VALUE klass) {
 VALUE ruby_curl_upload_stream_set(VALUE self, VALUE stream) {
   ruby_curl_upload *rbcu;
   TypedData_Get_Struct(self, ruby_curl_upload, &ruby_curl_upload_data_type, rbcu);
-  rbcu->stream = stream;
+  CURB_OBJ_WRITE(self, &rbcu->stream, stream);
   return stream;
 }
 /*

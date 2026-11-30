@@ -268,6 +268,9 @@ static void rb_curl_multi_run(VALUE self, CURLM *multi_handle, int *still_runnin
 static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg);
 static void rb_curl_multi_detach_all(ruby_curl_multi *rbcm);
 static void curl_multi_mark(void *ptr);
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_multi_compact(void *ptr);
+#endif
 static void ruby_curl_multi_ensure_handle(ruby_curl_multi *rbcm);
 static int rb_curl_multi_has_easy(ruby_curl_multi *rbcm, ruby_curl_easy *rbce);
 void rb_curl_multi_remove_request_reference(VALUE self, VALUE easy);
@@ -622,12 +625,16 @@ const rb_data_type_t ruby_curl_multi_data_type = {
     curl_multi_free,
     curl_multi_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
+#  ifdef HAVE_RB_GC_LOCATION
+    curl_multi_compact,
+#  else
     NULL, /* compact */
+#  endif
 #endif
   },
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
   NULL, NULL, /* parent, data */
-  RUBY_TYPED_FREE_IMMEDIATELY
+  RUBY_TYPED_FREE_IMMEDIATELY | CURB_TYPED_WB_PROTECTED
 #endif
 };
 
@@ -924,6 +931,7 @@ VALUE ruby_curl_multi_add(VALUE self, VALUE easy) {
 
   rbce->multi_attachment_generation = ++rbcm->attachment_sequence;
   st_insert(rbcm->attached, (st_data_t)rbce, (st_data_t)easy);
+  CURB_OBJ_WRITTEN(self, Qundef, easy);
   rbce->attached_multi = rbcm;
   rbcm->active++;
 
@@ -932,7 +940,7 @@ VALUE ruby_curl_multi_add(VALUE self, VALUE easy) {
   rbcm->running++;
 
   /* track a reference to associated multi handle */
-  rbce->multi = self;
+  CURB_OBJ_WRITE(easy, &rbce->multi, self);
 
   return self;
 }
@@ -1469,6 +1477,7 @@ static void rb_curl_multi_run(VALUE self, CURLM *multi_handle, int *still_runnin
 #define CURB_SOCKET_POLLER_BATCH 64
 
 typedef struct {
+  VALUE multi;            /* owning Curl::Multi Ruby object for write barriers */
   ruby_curl_multi *rbcm;  /* owns socket_io_cache and socket_poller_io for GC marking */
   st_table *sock_map;     /* key: int fd, value: int 'what' (CURL_POLL_*) */
   long long timeout_deadline_ms; /* absolute deadline for CURL_SOCKET_TIMEOUT */
@@ -1801,6 +1810,7 @@ static VALUE multi_socket_io_for_fd(multi_socket_ctx *ctx, int fd, int what) {
     }
     if (ctx->rbcm && ctx->rbcm->socket_io_cache) {
       st_insert(ctx->rbcm->socket_io_cache, (st_data_t)fd, (st_data_t)io);
+      CURB_OBJ_WRITTEN(ctx->multi, Qundef, io);
     }
   }
   return io;
@@ -1814,10 +1824,10 @@ static VALUE multi_socket_io_for_fd_protected(VALUE argp) {
 
 #ifdef CURB_SOCKET_POLLER
 static VALUE multi_socket_poller_io(VALUE self, multi_socket_ctx *ctx) {
-  (void)self;
   if (NIL_P(ctx->rbcm->socket_poller_io)) {
     /* The drive loop's ensure closes poller_fd itself. */
-    ctx->rbcm->socket_poller_io = multi_socket_create_io_mode(ctx->poller_fd, str_mode_r);
+    VALUE poller_io = multi_socket_create_io_mode(ctx->poller_fd, str_mode_r);
+    CURB_OBJ_WRITE(self, &ctx->rbcm->socket_poller_io, poller_io);
   }
   return ctx->rbcm->socket_poller_io;
 }
@@ -2425,6 +2435,7 @@ static VALUE ruby_curl_multi_socket_perform_impl(int argc, VALUE *argv, VALUE se
   }
 
   multi_socket_ctx ctx;
+  ctx.multi = self;
   ctx.rbcm = rbcm;
   ctx.sock_map = st_init_numtable();
   if (!ctx.sock_map) {
@@ -2821,7 +2832,7 @@ static VALUE ruby_curl_multi_with_perform_guard(int argc, VALUE *argv, VALUE sel
    * claiming ownership so repeated performs retain the full-lifetime guard. */
   ruby_curl_multi_ensure_handle(rbcm);
   rbcm->perform_active = 1;
-  rbcm->perform_thread = rb_thread_current();
+  CURB_OBJ_WRITE(self, &rbcm->perform_thread, rb_thread_current());
   args.argc = argc;
   args.argv = argv;
   args.self = self;
@@ -2906,18 +2917,45 @@ static VALUE ruby_curl_multi_mark_closed(VALUE self) {
   return self;
 }
 
-/* GC mark: keep attached easy VALUEs alive while associated. */
+/* GC mark: keep attached easy / cached IO VALUEs alive while associated. */
 static int mark_attached_i(st_data_t key, st_data_t val, st_data_t arg) {
-  VALUE easy = (VALUE)val;
-  if (!NIL_P(easy)) rb_gc_mark(easy);
+  VALUE obj = (VALUE)val;
+  (void)key;
+  (void)arg;
+  if (!NIL_P(obj)) {
+#if defined(HAVE_RB_GC_MARK_MOVABLE) && defined(HAVE_RB_GC_LOCATION) && defined(HAVE_RB_ST_FOREACH_WITH_REPLACE)
+    rb_gc_mark_movable(obj);
+#else
+    rb_gc_mark(obj);
+#endif
+  }
   return ST_CONTINUE;
 }
+
+#if defined(HAVE_RB_GC_LOCATION) && defined(HAVE_RB_ST_FOREACH_WITH_REPLACE)
+static int compact_table_check_i(st_data_t key, st_data_t val, st_data_t arg, int error) {
+  VALUE orig = (VALUE)val;
+  (void)key;
+  (void)arg;
+  (void)error;
+  if (NIL_P(orig)) return ST_CONTINUE;
+  return (rb_gc_location(orig) != orig) ? ST_REPLACE : ST_CONTINUE;
+}
+
+static int compact_table_replace_i(st_data_t *key, st_data_t *val, st_data_t arg, int existing) {
+  (void)key;
+  (void)arg;
+  (void)existing;
+  *val = (st_data_t)rb_gc_location((VALUE)*val);
+  return ST_CONTINUE;
+}
+#endif
 
 static void curl_multi_mark(void *ptr) {
   ruby_curl_multi *rbcm = (ruby_curl_multi *)ptr;
   if (!rbcm) return;
-  rb_gc_mark(rbcm->perform_thread);
-  rb_gc_mark(rbcm->socket_poller_io);
+  CURB_GC_MARK_MOVABLE(rbcm->perform_thread);
+  CURB_GC_MARK_MOVABLE(rbcm->socket_poller_io);
   if (rbcm->attached) {
     st_foreach(rbcm->attached, mark_attached_i, (st_data_t)0);
   }
@@ -2925,6 +2963,23 @@ static void curl_multi_mark(void *ptr) {
     st_foreach(rbcm->socket_io_cache, mark_attached_i, (st_data_t)0);
   }
 }
+
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_multi_compact(void *ptr) {
+  ruby_curl_multi *rbcm = (ruby_curl_multi *)ptr;
+  if (!rbcm) return;
+  rbcm->perform_thread = CURB_GC_LOCATION(rbcm->perform_thread);
+  rbcm->socket_poller_io = CURB_GC_LOCATION(rbcm->socket_poller_io);
+#ifdef HAVE_RB_ST_FOREACH_WITH_REPLACE
+  if (rbcm->attached) {
+    st_foreach_with_replace(rbcm->attached, compact_table_check_i, compact_table_replace_i, (st_data_t)0);
+  }
+  if (rbcm->socket_io_cache) {
+    st_foreach_with_replace(rbcm->socket_io_cache, compact_table_check_i, compact_table_replace_i, (st_data_t)0);
+  }
+#endif
+}
+#endif
 
 
 /* =================== INIT LIB =====================*/

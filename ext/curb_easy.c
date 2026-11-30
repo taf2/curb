@@ -898,13 +898,13 @@ static void store_protected_callback_error(ruby_curl_easy *rbce, int store_stand
   }
   if (curb_value_is_exception(err)) {
     if (store_standard_errors || !rb_obj_is_kind_of(err, rb_eStandardError)) {
-      rbce->callback_error = err;
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, err);
     }
   } else if (store_standard_errors) {
     int state = 0;
     VALUE exc = rb_protect(make_aborted_jump_exception, Qnil, &state);
     if (state == 0) {
-      rbce->callback_error = exc;
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, exc);
     } else {
       rb_set_errinfo(Qnil);
     }
@@ -1019,7 +1019,8 @@ static int ruby_curl_easy_body_limit_exceeded(ruby_curl_easy *rbce, size_t total
 
   if ((curl_off_t)total > limit - rbce->downloaded_body_bytes) {
     if (NIL_P(rbce->callback_error)) {
-      rbce->callback_error = rb_exc_new_cstr(eCurlErrFileSizeExceeded, "Maximum body size exceeded");
+      VALUE exc = rb_exc_new_cstr(eCurlErrFileSizeExceeded, "Maximum body size exceeded");
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, exc);
     }
     return 1;
   }
@@ -1455,15 +1456,28 @@ static int proc_debug_handler(CURL *curl,
 static void curl_easy_mark(void *ptr) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)ptr;
   if (rbce) {
-    if (!NIL_P(rbce->self)) { rb_gc_mark(rbce->self); }
-    if (!NIL_P(rbce->opts)) { rb_gc_mark(rbce->opts); }
-    if (!NIL_P(rbce->multi)) { rb_gc_mark(rbce->multi); }
-    if (!NIL_P(rbce->callback_error)) { rb_gc_mark(rbce->callback_error); }
+    if (!NIL_P(rbce->self)) { CURB_GC_MARK_MOVABLE(rbce->self); }
+    if (!NIL_P(rbce->opts)) { CURB_GC_MARK_MOVABLE(rbce->opts); }
+    if (!NIL_P(rbce->multi)) { CURB_GC_MARK_MOVABLE(rbce->multi); }
+    if (!NIL_P(rbce->callback_error)) { CURB_GC_MARK_MOVABLE(rbce->callback_error); }
 #ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+    /* libcurl holds a raw pointer into borrowed_post_body; keep it pinned. */
     rb_gc_mark(rbce->borrowed_post_body);
 #endif
   }
 }
+
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_easy_compact(void *ptr) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)ptr;
+  if (rbce) {
+    if (!NIL_P(rbce->self)) { rbce->self = CURB_GC_LOCATION(rbce->self); }
+    if (!NIL_P(rbce->opts)) { rbce->opts = CURB_GC_LOCATION(rbce->opts); }
+    if (!NIL_P(rbce->multi)) { rbce->multi = CURB_GC_LOCATION(rbce->multi); }
+    if (!NIL_P(rbce->callback_error)) { rbce->callback_error = CURB_GC_LOCATION(rbce->callback_error); }
+  }
+}
+#endif
 
 static void ruby_curl_easy_clear_headers_list(ruby_curl_easy *rbce) {
   if (!rbce || !rbce->curl_headers) {
@@ -1686,12 +1700,16 @@ const rb_data_type_t ruby_curl_easy_data_type = {
     curl_easy_free,
     curl_easy_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
-    NULL, /* compact - not needed */
+#  ifdef HAVE_RB_GC_LOCATION
+    curl_easy_compact,
+#  else
+    NULL, /* compact */
+#  endif
 #endif
   },
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
   NULL, NULL, /* parent, data */
-  RUBY_TYPED_FREE_IMMEDIATELY
+  RUBY_TYPED_FREE_IMMEDIATELY | CURB_TYPED_WB_PROTECTED
 #endif
 };
 
@@ -1743,8 +1761,8 @@ static ruby_curl_easy *ruby_curl_easy_get_idle_handle(VALUE self) {
 
 /* ================= ALLOC METHODS ====================*/
 
-static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
-  rbce->opts = rb_hash_new();
+static void ruby_curl_easy_zero(VALUE self, ruby_curl_easy *rbce) {
+  CURB_OBJ_WRITE(self, &rbce->opts, rb_hash_new());
 #ifndef HAVE_CURLOPT_COPYPOSTFIELDS
   rbce->borrowed_post_body = Qnil;
 #endif
@@ -1841,7 +1859,7 @@ static VALUE ruby_curl_easy_allocate(VALUE klass) {
 #ifndef HAVE_CURLOPT_COPYPOSTFIELDS
   rbce->borrowed_post_body = Qnil;
 #endif
-  ruby_curl_easy_zero(rbce);
+  ruby_curl_easy_zero(self, rbce);
   RB_GC_GUARD(self);
   return self;
 }
@@ -1884,8 +1902,8 @@ static VALUE ruby_curl_easy_initialize(int argc, VALUE *argv, VALUE self) {
   rbce->multi = Qnil;
   rbce->opts  = Qnil;
 
-  ruby_curl_easy_zero(rbce);
-  rbce->self = self;
+  ruby_curl_easy_zero(self, rbce);
+  CURB_OBJ_WRITE(self, &rbce->self, self);
 
   curb_easy_apply_thread_defaults(rbce);
   curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, &rbce->err_buf);
@@ -1933,7 +1951,7 @@ static VALUE duplicate_upload(VALUE upload) {
 
   new_upload = ruby_curl_upload_new(cCurlUpload);
   TypedData_Get_Struct(new_upload, ruby_curl_upload, &ruby_curl_upload_data_type, newrbcu);
-  newrbcu->stream = rbcu->stream;
+  CURB_OBJ_WRITE(new_upload, &newrbcu->stream, rbcu->stream);
   newrbcu->offset = rbcu->offset;
 
   return new_upload;
@@ -1962,11 +1980,14 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
    * Ruby references before invoking any operation that can raise or GC. */
   memcpy(newrbce, rbce, sizeof(ruby_curl_easy));
   newrbce->curl = NULL;
-  newrbce->self = clone;
+  CURB_OBJ_WRITE(clone, &newrbce->self, clone);
   newrbce->opts = Qnil;
   newrbce->multi = Qnil;
   newrbce->attached_multi = NULL;
   newrbce->callback_error = Qnil;
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  CURB_OBJ_WRITTEN(clone, Qundef, newrbce->borrowed_post_body);
+#endif
   newrbce->callback_active = 0;
   newrbce->setup_active = 0;
   newrbce->native_active = 0;
@@ -2077,7 +2098,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
 #endif
 
   if (rbce->opts != Qnil) {
-    newrbce->opts = rb_funcall(rbce->opts, idDup, 0);
+    CURB_OBJ_WRITE(clone, &newrbce->opts, rb_funcall(rbce->opts, idDup, 0));
   }
 
   if (newrbce->opts != Qnil) {
@@ -2134,8 +2155,8 @@ static VALUE ruby_curl_easy_close(VALUE self) {
 
   rbce->multi = Qnil;
 
-  ruby_curl_easy_zero(rbce);
-  rbce->self = self;
+  ruby_curl_easy_zero(self, rbce);
+  CURB_OBJ_WRITE(self, &rbce->self, self);
 
   curb_easy_apply_thread_defaults(rbce);
   curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, rbce->err_buf);
@@ -2184,8 +2205,8 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
   curl_easy_reset(rbce->curl);
   /* reset restored libcurl's default stderr, so ours is unused now. */
   ruby_curl_easy_close_stderr_file(rbce);
-  ruby_curl_easy_zero(rbce);
-  rbce->self = self;
+  ruby_curl_easy_zero(self, rbce);
+  CURB_OBJ_WRITE(self, &rbce->self, self);
 
   curb_easy_apply_thread_defaults(rbce);
   curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, &rbce->err_buf);
@@ -2595,7 +2616,7 @@ static VALUE ruby_curl_easy_post_body_set_with_mode_body(VALUE argp) {
       result = curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, RSTRING_PTR(transfer_body));
 #else
       result = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, RSTRING_PTR(transfer_body));
-      rbce->borrowed_post_body = transfer_body;
+      CURB_OBJ_WRITE(self, &rbce->borrowed_post_body, transfer_body);
 #endif
     }
     if (result != CURLE_OK) {
@@ -6268,7 +6289,7 @@ static VALUE ruby_curl_easy_multi_set(VALUE self, VALUE multi) {
     rb_curl_multi_remove_request_reference(old_multi, self);
   }
 
-  rbce->multi = multi;
+  CURB_OBJ_WRITE(self, &rbce->multi, multi);
   return rbce->multi;
 }
 

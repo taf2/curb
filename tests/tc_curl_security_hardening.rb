@@ -766,4 +766,158 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     assert_equal 200, easy.response_code
     assert_match(/\AGET\b/, easy.body_str)
   end
+
+  def test_typed_data_objects_are_wb_protected
+    require 'objspace'
+    omit('ObjectSpace.dump unavailable') unless ObjectSpace.respond_to?(:dump)
+
+    [
+      Curl::Easy.new('http://127.0.0.1:1/'),
+      Curl::Multi.new,
+      Curl::PostField.content('field', 'value'),
+      Curl::Upload.new
+    ].each do |obj|
+      dump = ObjectSpace.dump(obj)
+      assert_includes dump, '"wb_protected":true', "#{obj.class} should be WB-protected"
+    end
+  end
+
+  def test_generational_write_barriers_survive_minor_gc_for_all_typed_data
+    require 'stringio'
+    port, _log = scripted_server { |_| ok_response('hello-wb') }
+
+    easy = Curl::Easy.new("http://127.0.0.1:#{port}/old")
+    multi = Curl::Multi.new
+    pf = Curl::PostField.content('old_name', 'old_value')
+    upload = Curl::Upload.new
+
+    # Promote all four TypedData objects to the old generation.
+    4.times { GC.start }
+
+    # Assign fresh young objects into old-gen native VALUE slots.
+    easy.reset
+    easy.url = "http://127.0.0.1:#{port}/young"
+    easy.headers['X-Gen'] = +"young-#{object_id}"
+    young_easy = Curl::Easy.new("http://127.0.0.1:#{port}/young2")
+
+    multi.add(easy)
+    multi.add(young_easy)
+
+    pf.name = +"pf_name_#{object_id}"
+    pf.content = +"pf_content_#{object_id}"
+    pf.content_type = +"text/plain"
+    pf.local_file = +"local_#{object_id}"
+    pf.remote_file = +"remote_#{object_id}"
+    pf.set_content_proc { |_| +"dynamic_#{object_id}" }
+    upload.stream = StringIO.new(+"upload_payload_#{object_id}")
+
+    GC.start(full_mark: false)
+    GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
+
+    multi.perform
+    assert_equal 200, easy.response_code
+    assert_equal 'hello-wb', easy.body_str
+    assert_equal 200, young_easy.response_code
+    assert_equal 'hello-wb', young_easy.body_str
+    assert_equal "pf_name_#{object_id}", pf.name
+    assert_equal "pf_content_#{object_id}", pf.content
+    assert_equal "upload_payload_#{object_id}", upload.stream.read
+
+    # Verify callback_error write barrier on an old-gen Easy handle.
+    easy.on_body { |_| raise RuntimeError, +"young-cb-err-#{object_id}" }
+    err = assert_raise(RuntimeError) { easy.perform }
+    assert_equal "young-cb-err-#{object_id}", err.message
+    GC.start(full_mark: false)
+    GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
+  ensure
+    multi.close if multi
+  end
+
+  def test_gc_compaction_during_active_multi_and_socket_perform
+    omit('GC.verify_compaction_references unavailable') unless GC.respond_to?(:verify_compaction_references)
+
+    port, _log = scripted_server { |_| ok_response('compact-ok' * 128) }
+    multi = Curl::Multi.new
+    easies = 3.times.map do |idx|
+      e = Curl::Easy.new("http://127.0.0.1:#{port}/compact-#{idx}")
+      e.headers['X-Idx'] = +"idx-#{idx}"
+      e
+    end
+
+    compacted_in_body = false
+    compacted_in_complete = false
+    easies[0].on_body do |chunk|
+      unless compacted_in_body
+        compacted_in_body = true
+        GC.verify_compaction_references(expand_heap: true, toward: :empty)
+      end
+      chunk.bytesize
+    end
+    easies[0].on_complete do |completed|
+      unless compacted_in_complete
+        compacted_in_complete = true
+        GC.verify_compaction_references(expand_heap: true, toward: :empty)
+      end
+      assert_equal 200, completed.response_code
+    end
+
+    easies.each { |e| multi.add(e) }
+    GC.verify_compaction_references(expand_heap: true, toward: :empty)
+    multi.perform
+    assert compacted_in_body
+    assert compacted_in_complete
+    easies.each { |e| assert_equal 200, e.response_code }
+
+    # Also exercise _socket_perform (socket_io_cache + socket_poller_io compaction).
+    if multi.respond_to?(:_socket_perform, true)
+      e_sock = Curl::Easy.new("http://127.0.0.1:#{port}/sock-compact")
+      sock_compacted = false
+      e_sock.on_body do |chunk|
+        unless sock_compacted
+          sock_compacted = true
+          GC.verify_compaction_references(expand_heap: true, toward: :empty)
+        end
+        chunk.bytesize
+      end
+      multi.add(e_sock)
+      multi.__send__(:_socket_perform)
+      assert sock_compacted
+      assert_equal 200, e_sock.response_code
+    end
+
+    GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
+  ensure
+    multi.close if multi
+  end
+
+  def test_postfield_and_upload_survive_compaction_and_transfers
+    omit('GC.verify_compaction_references unavailable') unless GC.respond_to?(:verify_compaction_references)
+    require 'stringio'
+
+    pf_static = Curl::PostField.content(+'alpha', +'one=two&three')
+    pf_dynamic = Curl::PostField.content(+'beta') { |_| +'from-proc' }
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.multipart_form_post = true
+    cloned = easy.clone
+
+    upload_easy = Curl::Easy.new(TestServlet.url)
+    upload_easy.put_data = StringIO.new(+'put-compaction-body')
+
+    GC.verify_compaction_references(expand_heap: true, toward: :empty)
+
+    assert_equal 'alpha=one%3Dtwo%26three', pf_static.to_s
+    cloned.http_post(pf_static, pf_dynamic)
+    assert_equal 200, cloned.response_code
+    assert_includes cloned.body_str, 'one=two&three'
+    assert_includes cloned.body_str, 'from-proc'
+
+    upload_easy.perform
+    assert_equal 200, upload_easy.response_code
+    assert_includes upload_easy.body_str, 'put-compaction-body'
+    GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
+  ensure
+    easy.close if easy
+    cloned.close if cloned
+    upload_easy.close if upload_easy
+  end
 end

@@ -71,12 +71,17 @@ void append_to_form(VALUE self,
   }
   is_file = !NIL_P(rbcpf->local_file) || !NIL_P(rbcpf->remote_file);
   if (!NIL_P(rbcpf->content_proc)) {
-    rbcpf->buffer_str = rb_funcall(rbcpf->content_proc, idCall, 1, self);
-    StringValue(rbcpf->buffer_str);
-    content = form_string_snapshot(rbcpf->buffer_str, strings);
+    VALUE buf = rb_funcall(rbcpf->content_proc, idCall, 1, self);
+    StringValue(buf);
+    CURB_OBJ_WRITE(self, &rbcpf->buffer_str, buf);
+    content = form_string_snapshot(buf, strings);
   } else if (!NIL_P(rbcpf->content)) {
-    StringValue(rbcpf->content);
-    content = form_string_snapshot(rbcpf->content, strings);
+    VALUE c = rbcpf->content;
+    StringValue(c);
+    if (c != rbcpf->content) {
+      CURB_OBJ_WRITE(self, &rbcpf->content, c);
+    }
+    content = form_string_snapshot(c, strings);
   }
 
   name = form_string_snapshot(rbcpf->name, strings);
@@ -87,7 +92,7 @@ void append_to_form(VALUE self,
       }
     } else if (!NIL_P(rbcpf->local_file)) {
       local = form_string_snapshot(rbcpf->local_file, strings);
-      if (NIL_P(rbcpf->remote_file)) rbcpf->remote_file = rbcpf->local_file;
+      if (NIL_P(rbcpf->remote_file)) CURB_OBJ_WRITE(self, &rbcpf->remote_file, rbcpf->local_file);
     } else {
       rb_raise(eCurlErrInvalidPostField, "Cannot post file upload field with no data");
     }
@@ -170,15 +175,30 @@ void append_to_form(VALUE self,
 static void curl_postfield_mark(void *ptr) {
   ruby_curl_postfield *rbcpf = (ruby_curl_postfield *)ptr;
   if (rbcpf) {
-    rb_gc_mark(rbcpf->name);
-    rb_gc_mark(rbcpf->content);
-    rb_gc_mark(rbcpf->content_type);
-    rb_gc_mark(rbcpf->content_proc);
-    rb_gc_mark(rbcpf->local_file);
-    rb_gc_mark(rbcpf->remote_file);
-    rb_gc_mark(rbcpf->buffer_str);
+    CURB_GC_MARK_MOVABLE(rbcpf->name);
+    CURB_GC_MARK_MOVABLE(rbcpf->content);
+    CURB_GC_MARK_MOVABLE(rbcpf->content_type);
+    CURB_GC_MARK_MOVABLE(rbcpf->content_proc);
+    CURB_GC_MARK_MOVABLE(rbcpf->local_file);
+    CURB_GC_MARK_MOVABLE(rbcpf->remote_file);
+    CURB_GC_MARK_MOVABLE(rbcpf->buffer_str);
   }
 }
+
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_postfield_compact(void *ptr) {
+  ruby_curl_postfield *rbcpf = (ruby_curl_postfield *)ptr;
+  if (rbcpf) {
+    rbcpf->name = CURB_GC_LOCATION(rbcpf->name);
+    rbcpf->content = CURB_GC_LOCATION(rbcpf->content);
+    rbcpf->content_type = CURB_GC_LOCATION(rbcpf->content_type);
+    rbcpf->content_proc = CURB_GC_LOCATION(rbcpf->content_proc);
+    rbcpf->local_file = CURB_GC_LOCATION(rbcpf->local_file);
+    rbcpf->remote_file = CURB_GC_LOCATION(rbcpf->remote_file);
+    rbcpf->buffer_str = CURB_GC_LOCATION(rbcpf->buffer_str);
+  }
+}
+#endif
 
 static size_t curl_postfield_memsize(const void *ptr) {
   (void)ptr;
@@ -192,12 +212,16 @@ const rb_data_type_t ruby_curl_postfield_data_type = {
     RUBY_TYPED_DEFAULT_FREE,
     curl_postfield_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
+#  ifdef HAVE_RB_GC_LOCATION
+    curl_postfield_compact,
+#  else
     NULL, /* compact */
+#  endif
 #endif
   },
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
   NULL, NULL, /* parent, data */
-  RUBY_TYPED_FREE_IMMEDIATELY
+  RUBY_TYPED_FREE_IMMEDIATELY | CURB_TYPED_WB_PROTECTED
 #endif
 };
 
@@ -221,35 +245,42 @@ const rb_data_type_t ruby_curl_postfield_data_type = {
 static VALUE ruby_curl_postfield_new_content(int argc, VALUE *argv, VALUE klass) {
   VALUE self;
   ruby_curl_postfield *rbcpf;
+  VALUE name = Qnil, content = Qnil, content_type = Qnil, content_proc = Qnil;
 
-  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
-  MEMZERO(rbcpf, ruby_curl_postfield, 1);
- 
   // wierdness - we actually require two args, unless a block is provided, but
   // we have to work that out below.
-  rb_scan_args(argc, argv, "12&", &rbcpf->name, &rbcpf->content, &rbcpf->content_type, &rbcpf->content_proc);
+  rb_scan_args(argc, argv, "12&", &name, &content, &content_type, &content_proc);
 
   // special handling if theres a block, second arg is actually content_type
-  if (rbcpf->content_proc != Qnil) {
-    if (rbcpf->content != Qnil) {
+  if (content_proc != Qnil) {
+    if (content != Qnil) {
       // we were given a content-type
-      rbcpf->content_type = rbcpf->content;
-      rbcpf->content = Qnil;
+      content_type = content;
+      content = Qnil;
     } else {
       // default content type      
-      rbcpf->content_type = Qnil;
+      content_type = Qnil;
     }
   } else {
     // no block, so make sure content was provided    
-    if (rbcpf->content == Qnil) {
+    if (content == Qnil) {
       rb_raise(rb_eArgError, "Incorrect number of arguments (expected 2 or 3)");
     }    
   }
-      
-  /* assoc objects */
+
+  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
+  rbcpf->name = Qnil;
+  rbcpf->content = Qnil;
+  rbcpf->content_type = Qnil;
+  rbcpf->content_proc = Qnil;
   rbcpf->local_file = Qnil;
   rbcpf->remote_file = Qnil;
   rbcpf->buffer_str = Qnil;
+
+  CURB_OBJ_WRITE(self, &rbcpf->name, name);
+  CURB_OBJ_WRITE(self, &rbcpf->content, content);
+  CURB_OBJ_WRITE(self, &rbcpf->content_type, content_type);
+  CURB_OBJ_WRITE(self, &rbcpf->content_proc, content_proc);
  
   return self;
 }
@@ -271,35 +302,42 @@ static VALUE ruby_curl_postfield_new_file(int argc, VALUE *argv, VALUE klass) {
   // TODO needs to handle content-type too
   VALUE self;
   ruby_curl_postfield *rbcpf;
+  VALUE name = Qnil, local_file = Qnil, remote_file = Qnil, content_proc = Qnil;
 
-  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
-  MEMZERO(rbcpf, ruby_curl_postfield, 1);
-
-  rb_scan_args(argc, argv, "21&", &rbcpf->name, &rbcpf->local_file, &rbcpf->remote_file, &rbcpf->content_proc);
+  rb_scan_args(argc, argv, "21&", &name, &local_file, &remote_file, &content_proc);
 
   // special handling if theres a block, second arg is actually remote name.
-  if (rbcpf->content_proc != Qnil) {
-    if (rbcpf->local_file != Qnil) {
+  if (content_proc != Qnil) {
+    if (local_file != Qnil) {
       // we were given a local file
-      if (rbcpf->remote_file == Qnil) {
+      if (remote_file == Qnil) {
         // we weren't given a remote, so local is actually remote
         // (correct block call form)
-        rbcpf->remote_file = rbcpf->local_file;
+        remote_file = local_file;
       }
  
       // Shouldn't get a local file, so can ignore it.
-      rbcpf->local_file = Qnil;
+      local_file = Qnil;
     }
   } else {
-    if (rbcpf->remote_file == Qnil) {
-      rbcpf->remote_file = rbcpf->local_file;
+    if (remote_file == Qnil) {
+      remote_file = local_file;
     }
   }
- 
-  /* assoc objects */
+
+  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
+  rbcpf->name = Qnil;
   rbcpf->content = Qnil;
   rbcpf->content_type = Qnil;
+  rbcpf->content_proc = Qnil;
+  rbcpf->local_file = Qnil;
+  rbcpf->remote_file = Qnil;
   rbcpf->buffer_str = Qnil;
+
+  CURB_OBJ_WRITE(self, &rbcpf->name, name);
+  CURB_OBJ_WRITE(self, &rbcpf->local_file, local_file);
+  CURB_OBJ_WRITE(self, &rbcpf->remote_file, remote_file);
+  CURB_OBJ_WRITE(self, &rbcpf->content_proc, content_proc);
  
   return self;
 }

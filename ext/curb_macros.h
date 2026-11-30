@@ -31,7 +31,7 @@
                                                                     \
             TypedData_Get_Struct(self, type, &type##_data_type, ptr); \
             CURB_CHECK_ACCESS_##type(ptr);                          \
-            ptr->attr = attr;                                       \
+            CURB_OBJ_WRITE(self, &ptr->attr, attr);                 \
                                                                     \
             return attr;
 
@@ -86,13 +86,14 @@
 /* special setter for on_event handlers that take a block */
 #define CURB_HANDLER_PROC_SETTER(type, handler)                     \
             type *ptr;                                              \
-            VALUE oldproc;                                          \
+            VALUE oldproc, newproc = Qnil;                          \
                                                                     \
             TypedData_Get_Struct(self, type, &type##_data_type, ptr); \
             CURB_CHECK_ACCESS_##type(ptr);                          \
                                                                     \
             oldproc = ptr->handler;                                 \
-            rb_scan_args(argc, argv, "0&", &ptr->handler);          \
+            rb_scan_args(argc, argv, "0&", &newproc);               \
+            CURB_OBJ_WRITE(self, &ptr->handler, newproc);           \
                                                                     \
             return oldproc;                                         \
 
