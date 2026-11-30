@@ -34,10 +34,10 @@ class TestCurbCurlEasyCookielist < Test::Unit::TestCase
 
     easy.url = "#{TestServlet.url}/get_cookies"
     easy.perform
-    assert_equal 'c6=v6; c5=v5; c4=v4; c3=v3', easy.body_str
+    assert_same_cookie_pairs 'c6=v6; c5=v5; c4=v4; c3=v3', easy.body_str
     easy.url = "http://localhost:#{TestServlet.port}#{TestServlet.path}/get_cookies"
     easy.perform
-    assert_equal 'c2=v2; c1=v1', easy.body_str
+    assert_same_cookie_pairs 'c2=v2; c1=v1', easy.body_str
   end
 
   # libcurl documentation says: "This option also enables the cookie engine", but it's not tracked on the curb level
@@ -57,7 +57,7 @@ class TestCurbCurlEasyCookielist < Test::Unit::TestCase
 
     assert !easy.enable_cookies?
     assert_equal [".localhost\tTRUE\t/\tFALSE\t#{expires.to_time.to_i}\tc1\tv1", "localhost\tFALSE\t/\tFALSE\t#{expires.to_time.to_i}\tc2\tv2"], easy.cookielist
-    assert_equal 'c2=v2; c1=v1', easy.body_str
+    assert_same_cookie_pairs 'c2=v2; c1=v1', easy.body_str
   end
 
   def test_setopt_cookielist_invalid_format
@@ -89,7 +89,7 @@ class TestCurbCurlEasyCookielist < Test::Unit::TestCase
     ]
     assert_equal expected_cookielist, easy.cookielist
     easy.perform
-    assert_equal 'permanent_http_only=45; session_http_only=42; permanent=44; session=43', easy.body_str
+    assert_same_cookie_pairs 'permanent_http_only=45; session_http_only=42; permanent=44; session=43', easy.body_str
   end
 
   # Multiple cookies and comments are not supported
@@ -213,8 +213,8 @@ class TestCurbCurlEasyCookielist < Test::Unit::TestCase
         ]
         assert_equal expected_cookielist, easy.cookielist
         easy.perform
-        # Be careful, duplicates are not removed
-        assert_equal 'permanent_file=84; session_file=840; permanent=84; session=840; permanent=42; session=420', easy.body_str
+        # Be careful, duplicates are not removed. libcurl does not promise an order.
+        assert_same_cookie_pairs 'permanent_file=84; session_file=840; permanent=84; session=840; permanent=42; session=420', easy.body_str
       ensure
         File.unlink(cookiefile) if File.exist?(cookiefile)
       end
@@ -270,9 +270,19 @@ class TestCurbCurlEasyCookielist < Test::Unit::TestCase
     easy.setopt(Curl::CURLOPT_COOKIELIST, 'Set-Cookie: session=420; domain=localhost;')
     assert_equal [".localhost\tTRUE\t/\tFALSE\t#{expires.to_time.to_i}\tpermanent\t42", ".localhost\tTRUE\t/\tFALSE\t0\tsession\t420"], easy.cookielist
     easy.perform
-    assert_equal 'permanent=42; session=420', easy.body_str
+    assert_same_cookie_pairs 'permanent=42; session=420', easy.body_str
 
     yield easy
+  end
+
+  # The Cookie request header is an unordered collection of name=value pairs.
+  # libcurl's outgoing cookie order changes between versions, so compare the
+  # sorted pairs (preserving duplicates) rather than the joined string.
+  def assert_same_cookie_pairs(expected, actual)
+    pairs = lambda do |header|
+      header.to_s.dup.force_encoding(Encoding::UTF_8).split('; ').reject(&:empty?).sort
+    end
+    assert_equal pairs.call(expected), pairs.call(actual)
   end
 
   include TestServerMethods
