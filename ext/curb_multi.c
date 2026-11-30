@@ -790,7 +790,7 @@ static VALUE ruby_curl_multi_pipeline(VALUE self, VALUE method) {
   ruby_curl_multi_ensure_handle(rbcm);
   curl_multi_setopt(rbcm->handle, CURLMOPT_PIPELINING, value);
 #endif
-  return method == Qtrue ? 1 : 0;
+  return method;
 }
 
 /*

@@ -13,9 +13,10 @@ module Curl
     end
 
     def normalize_download_arguments(filename, options)
-      if download_options_hash?(filename) && options.empty?
-        options = filename
-        filename = nil
+      if filename.is_a?(Hash)
+        raise ArgumentError, "download options specified twice" unless options.nil? || options.empty?
+
+        return [nil, filename]
       end
 
       [filename, options || {}]

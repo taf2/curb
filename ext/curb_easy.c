@@ -184,7 +184,10 @@ static int curb_ipv6_is_unsafe_destination(const unsigned char *ip) {
 }
 
 static void curb_clear_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
-  if (!rbce || !rbce->network_allowed_cidr_rules) return;
+  if (!rbce) return;
+
+  rbce->network_allowed_cidr_rules_set = 0;
+  if (!rbce->network_allowed_cidr_rules) return;
 
   xfree(rbce->network_allowed_cidr_rules);
   rbce->network_allowed_cidr_rules = NULL;
@@ -458,7 +461,10 @@ static VALUE curb_normalize_host_list(VALUE hosts) {
 static void curb_clear_network_allowed_hosts(ruby_curl_easy *rbce) {
   size_t i;
 
-  if (!rbce || !rbce->network_allowed_hosts) return;
+  if (!rbce) return;
+
+  rbce->network_allowed_hosts_set = 0;
+  if (!rbce->network_allowed_hosts) return;
 
   for (i = 0; i < rbce->network_allowed_host_count; i++) {
     if (rbce->network_allowed_hosts[i]) xfree(rbce->network_allowed_hosts[i]);
@@ -488,6 +494,7 @@ static void curb_prepare_network_allowed_hosts(ruby_curl_easy *rbce) {
   hosts = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_hosts"));
   if (NIL_P(hosts)) return;
 
+  rbce->network_allowed_hosts_set = 1;
   count = RARRAY_LEN(hosts);
   if (count <= 0) return;
 
@@ -505,7 +512,7 @@ static void curb_prepare_network_allowed_hosts(ruby_curl_easy *rbce) {
 static int curb_host_rules_match(const ruby_curl_easy *rbce, const char *host) {
   size_t i;
 
-  if (!rbce || rbce->network_allowed_host_count == 0) return 1;
+  if (!rbce || !rbce->network_allowed_hosts_set) return 1;
 
   for (i = 0; i < rbce->network_allowed_host_count; i++) {
     if (strcmp(host, rbce->network_allowed_hosts[i]) == 0) return 1;
@@ -527,6 +534,7 @@ static void curb_prepare_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
   cidrs = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_cidrs"));
   if (NIL_P(cidrs)) return;
 
+  rbce->network_allowed_cidr_rules_set = 1;
   count = RARRAY_LEN(cidrs);
   if (count <= 0) return;
 
@@ -544,7 +552,7 @@ static void curb_prepare_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
 static int curb_cidr_rules_match(const ruby_curl_easy *rbce, unsigned char family, const unsigned char *ip) {
   size_t i;
 
-  if (!rbce || rbce->network_allowed_cidr_rule_count == 0) return 1;
+  if (!rbce || !rbce->network_allowed_cidr_rules_set) return 1;
 
   for (i = 0; i < rbce->network_allowed_cidr_rule_count; i++) {
     const curb_cidr_rule *rule = &rbce->network_allowed_cidr_rules[i];
@@ -627,7 +635,7 @@ static int curb_host_allowlist_prereq(void *clientp,
   (void)conn_primary_port;
   (void)conn_local_port;
 
-  if (!rbce || rbce->network_allowed_host_count == 0) {
+  if (!rbce || !rbce->network_allowed_hosts_set) {
     return CURL_PREREQFUNC_OK;
   }
 
@@ -803,7 +811,7 @@ static curl_socket_t curb_public_network_opensocket(void *clientp, curlsocktype 
     return CURL_SOCKET_BAD;
   }
 
-  if (!checked_destination_address && rbce && rbce->network_allowed_cidr_rule_count > 0) {
+  if (!checked_destination_address && rbce && rbce->network_allowed_cidr_rules_set) {
     curb_store_destination_error(rbce, "unknown", "outside allowed CIDR ranges");
     return CURL_SOCKET_BAD;
   }
@@ -1610,6 +1618,8 @@ static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
   rbce->network_allowed_hosts = NULL;
   rbce->network_allowed_cidr_rule_count = 0;
   rbce->network_allowed_host_count = 0;
+  rbce->network_allowed_cidr_rules_set = 0;
+  rbce->network_allowed_hosts_set = 0;
   /* Callers that may hold a stream close it before zeroing. */
   rbce->stderr_file = NULL;
 
@@ -1836,8 +1846,10 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   newrbce->curl_connect_to = (rbce->curl_connect_to) ? duplicate_curl_slist(rbce->curl_connect_to) : NULL;
   newrbce->network_allowed_cidr_rules = NULL;
   newrbce->network_allowed_cidr_rule_count = 0;
+  newrbce->network_allowed_cidr_rules_set = 0;
   newrbce->network_allowed_hosts = NULL;
   newrbce->network_allowed_host_count = 0;
+  newrbce->network_allowed_hosts_set = 0;
 
   /* duphandle copied the original's CURLOPT_STDERR pointer; give the clone
    * its own stream so neither handle can outlive the other's. */
@@ -2443,10 +2455,8 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
    * Validate and prepare Ruby-visible state before mutating the CURL handle.
    * Several branches below can raise (header type, stat, size, to_s).
    */
-  if (!rb_easy_nil("headers")) {
-    if (rb_easy_type_check("headers", T_ARRAY) || rb_easy_type_check("headers", T_STRING)) {
-      rb_raise(rb_eRuntimeError, "Must set headers as a HASH to modify the headers in an PUT request");
-    }
+  if (!rb_easy_nil("headers") && !rb_easy_type_check("headers", T_HASH)) {
+    rb_raise(rb_eRuntimeError, "Must set headers as a HASH to modify the headers in an PUT request");
   }
 
   if (!NIL_P(data) && !rb_respond_to(data, rb_intern("read"))) {
@@ -2464,22 +2474,23 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
 
   if (!NIL_P(data) && rb_respond_to(data, rb_intern("read"))) {
     VALUE stat = Qnil;
+    VALUE content_length = rb_hash_aref(headers, rb_str_new2("Content-Length"));
     if (rb_respond_to(data, rb_intern("stat"))) {
       stat = rb_funcall(data, rb_intern("stat"), 0);
     }
-    if(!NIL_P(stat) && stat != Qfalse && rb_hash_aref(headers, rb_str_new2("Content-Length")) == Qnil) {
+    if (!NIL_P(stat) && stat != Qfalse && NIL_P(content_length)) {
       VALUE size;
-      if( rb_hash_aref(headers, rb_str_new2("Expect")) == Qnil ) {
+      if (rb_hash_aref(headers, rb_str_new2("Expect")) == Qnil) {
         rb_hash_aset(headers, rb_str_new2("Expect"), rb_str_new2(""));
       }
       size = rb_funcall(stat, rb_intern("size"), 0);
       infile_size = size;
     }
-    else if( rb_hash_aref(headers, rb_str_new2("Content-Length")) == Qnil && rb_hash_aref(headers, rb_str_new2("Transfer-Encoding")) == Qnil ) {
+    else if (NIL_P(content_length) && rb_hash_aref(headers, rb_str_new2("Transfer-Encoding")) == Qnil) {
       rb_hash_aset(headers, rb_str_new2("Transfer-Encoding"), rb_str_new2("chunked"));
     }
-    else if( rb_hash_aref(headers, rb_str_new2("Content-Length")) ) {
-      VALUE size = rb_funcall(rb_hash_aref(headers, rb_str_new2("Content-Length")), rb_intern("to_i"), 0);
+    else if (RTEST(content_length)) {
+      VALUE size = rb_funcall(content_length, rb_intern("to_i"), 0);
       infile_size = size;
     }
   }
@@ -2519,7 +2530,17 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
 #endif
 
   if (!NIL_P(infile_size)) {
+#ifdef HAVE_CURLOPT_INFILESIZE_LARGE
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)NUM2LL(infile_size));
+#else
     curl_easy_setopt(curl, CURLOPT_INFILESIZE, NUM2LONG(infile_size));
+#endif
+  } else {
+#ifdef HAVE_CURLOPT_INFILESIZE_LARGE
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)-1);
+#else
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE, -1L);
+#endif
   }
 
   // if we made it this far, all should be well.
@@ -3453,7 +3474,23 @@ static VALUE ruby_curl_easy_ssl_verify_peer_q(VALUE self) {
  * The server could be lying. To control lying, see ssl_verify_peer? .
  */
 static VALUE ruby_curl_easy_ssl_verify_host_set(VALUE self, VALUE ssl_verify_host) {
-  CURB_IMMED_SETTER(ruby_curl_easy, ssl_verify_host, 0);
+  ruby_curl_easy *ptr;
+
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  if (NIL_P(ssl_verify_host)) {
+    ptr->ssl_verify_host = 0;
+  } else {
+    long value = NUM2LONG(ssl_verify_host);
+    if (value != 0 && value != 1 && value != 2) {
+      rb_raise(rb_eArgError, "Invalid ssl_verify_host %ld (expected 0 or 2)", value);
+    }
+    /* libcurl >= 7.28.1 rejects 1 with CURLE_BAD_FUNCTION_ARGUMENT; promote to 2
+     * so callers enabling verification never silently retain a disabled setting. */
+    ptr->ssl_verify_host = (value == 1) ? 2 : value;
+  }
+
+  return ssl_verify_host;
 }
 
 /*
@@ -4140,7 +4177,9 @@ static VALUE cb_each_ftp_command(VALUE ftp_command, VALUE wrap, int _c, const VA
   TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
 
   ftp_command_string = rb_obj_as_string(ftp_command);
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(ftp_command_string));
+  StringValue(ftp_command_string);
+  curb_check_header_line(ftp_command_string, "FTP command");
+  struct curl_slist *new_list = curl_slist_append(*list, StringValueCStr(ftp_command_string));
   if (!new_list) {
     rb_raise(rb_eNoMemError, "Failed to append to FTP command list");
   }
@@ -4363,7 +4402,10 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 
   /* encoding */
   if (!rb_easy_nil("encoding")) {
-    curl_easy_setopt(curl, CURLOPT_ENCODING, rb_easy_get_str("encoding"));
+    VALUE encoding = curb_easy_opt_string(rbce, "encoding");
+    curb_check_header_line(encoding, "Accept-Encoding header");
+    curl_easy_setopt(curl, CURLOPT_ENCODING, StringValueCStr(encoding));
+    RB_GC_GUARD(encoding);
   }
 
   // progress and debug procs
@@ -4418,8 +4460,13 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   curl_easy_setopt(curl, CURLOPT_HTTPPROXYTUNNEL,
                    public_policy_disables_proxy ? 0L : rbce->proxy_tunnel);
   curl_easy_setopt(curl, CURLOPT_FILETIME, rbce->fetch_file_time);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, rbce->ssl_verify_peer);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, rbce->ssl_verify_host);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, (long)rbce->ssl_verify_peer);
+  {
+    CURLcode verify_host_rc = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, rbce->ssl_verify_host ? 2L : 0L);
+    if (verify_host_rc != CURLE_OK) {
+      raise_curl_easy_error_exception(verify_host_rc);
+    }
+  }
 
   if ((rbce->use_netrc != Qnil) && (rbce->use_netrc != Qfalse)) {
     curl_easy_setopt(curl, CURLOPT_NETRC, CURL_NETRC_OPTIONAL);
@@ -4433,9 +4480,14 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, rbce->timeout_ms);
 #endif
 
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, rbce->connect_timeout);
 #ifdef HAVE_CURLOPT_CONNECTTIMEOUT_MS
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, rbce->connect_timeout_ms);
+  if (rbce->connect_timeout_ms > 0) {
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, (long)rbce->connect_timeout_ms);
+  } else {
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)rbce->connect_timeout);
+  }
+#else
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)rbce->connect_timeout);
 #endif
   curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, rbce->dns_cache_timeout);
 
@@ -6160,6 +6212,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
 #endif
 #ifdef HAVE_CURLOPT_FTP_ALTERNATIVE_TO_USER
   case CURLOPT_FTP_ALTERNATIVE_TO_USER:
+    if (!NIL_P(val)) curb_check_header_line(StringValue(val), "FTP alternative-to-user command");
     curl_easy_setopt(rbce->curl, CURLOPT_FTP_ALTERNATIVE_TO_USER, NIL_P(val) ? NULL : StringValueCStr(val));
     break;
 #endif
@@ -6180,6 +6233,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
 #endif
 #ifdef HAVE_CURLOPT_FTP_ACCOUNT
   case CURLOPT_FTP_ACCOUNT:
+    if (!NIL_P(val)) curb_check_header_line(StringValue(val), "FTP account");
     curl_easy_setopt(rbce->curl, CURLOPT_FTP_ACCOUNT, NIL_P(val) ? NULL : StringValueCStr(val));
     break;
 #endif
@@ -6190,7 +6244,14 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     break;
 #endif
   case CURLOPT_RANGE: {
-    curl_easy_setopt(rbce->curl, CURLOPT_RANGE, StringValueCStr(val));
+    if (!NIL_P(val)) {
+      VALUE range_str = StringValue(val);
+      curb_check_header_line(range_str, "Range header");
+      curl_easy_setopt(rbce->curl, CURLOPT_RANGE, StringValueCStr(range_str));
+      RB_GC_GUARD(range_str);
+    } else {
+      curl_easy_setopt(rbce->curl, CURLOPT_RANGE, NULL);
+    }
     } break;
   case CURLOPT_RESUME_FROM: {
     curl_easy_setopt(rbce->curl, CURLOPT_RESUME_FROM, NUM2LONG(val));
@@ -6281,20 +6342,31 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     rb_easy_set("stderr_io", val);
     } break;
   case CURLOPT_PROTOCOLS:
-  case CURLOPT_REDIR_PROTOCOLS:
-    curl_easy_setopt(rbce->curl, option, NUM2LONG(val));
+  case CURLOPT_REDIR_PROTOCOLS: {
+    CURLcode ecode = curl_easy_setopt(rbce->curl, option, NUM2LONG(val));
+    if (ecode != CURLE_OK) {
+      raise_curl_easy_error_exception(ecode);
+    }
     if (option == CURLOPT_PROTOCOLS) rbce->protocols_set = 1;
-    break;
+    } break;
 #ifdef HAVE_CURLOPT_PROTOCOLS_STR
-  case CURLOPT_PROTOCOLS_STR:
-    curl_easy_setopt(rbce->curl, CURLOPT_PROTOCOLS_STR, NIL_P(val) ? NULL : StringValueCStr(val));
+  case CURLOPT_PROTOCOLS_STR: {
+    const char *protos = NIL_P(val) ? NULL : StringValueCStr(val);
+    CURLcode ecode = curl_easy_setopt(rbce->curl, CURLOPT_PROTOCOLS_STR, protos);
+    if (ecode != CURLE_OK) {
+      raise_curl_easy_error_exception(ecode);
+    }
     rbce->protocols_set = !NIL_P(val);
-    break;
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_REDIR_PROTOCOLS_STR
-  case CURLOPT_REDIR_PROTOCOLS_STR:
-    curl_easy_setopt(rbce->curl, CURLOPT_REDIR_PROTOCOLS_STR, NIL_P(val) ? NULL : StringValueCStr(val));
-    break;
+  case CURLOPT_REDIR_PROTOCOLS_STR: {
+    const char *protos = NIL_P(val) ? NULL : StringValueCStr(val);
+    CURLcode ecode = curl_easy_setopt(rbce->curl, CURLOPT_REDIR_PROTOCOLS_STR, protos);
+    if (ecode != CURLE_OK) {
+      raise_curl_easy_error_exception(ecode);
+    }
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_SSL_SESSIONID_CACHE
   case CURLOPT_SSL_SESSIONID_CACHE:

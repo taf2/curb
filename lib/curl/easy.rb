@@ -141,14 +141,19 @@ module Curl
       end
     end
 
+    STATUS_LINE_RE = /^HTTP\/\d(?:\.\d)?[ \t]+(\d+(?:[ \t]+[^\r\n]*)?)\r\n/
+    private_constant :STATUS_LINE_RE
+
     #
     # call-seq:
     #   easy.status  => String
     #
     def status
-      # Matches the last HTTP Status - following the HTTP protocol specification 'Status-Line = HTTP-Version SP Status-Code SP (Opt:)Reason-Phrase CRLF'
-      statuses = self.header_str.to_s.scan(/HTTP\/\d(\.\d)?\s(\d+\s.*)\r\n/).map {|match| match[1] }
-      statuses.last.strip if statuses.length > 0
+      # Matches the last HTTP Status-Line at start of line, avoiding header spoofing
+      # and quadratic regex backtracking while supporting HTTP/2 status lines without reason phrase.
+      last_status = nil
+      self.header_str.to_s.scan(STATUS_LINE_RE) { |match| last_status = match[0] }
+      last_status&.strip
     end
 
     #
@@ -441,8 +446,8 @@ module Curl
     end
 
     def ssl_verify_host=(value)
-      value = 1 if value.class == TrueClass
-      value = 0 if value.class == FalseClass
+      value = 2 if value.equal?(true)
+      value = 0 if value.equal?(false)
       self.ssl_verify_host_integer=value
     end
 

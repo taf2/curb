@@ -98,13 +98,20 @@ module Curl
       def http(urls_with_config, multi_options={}, &blk)
         m = Curl::Multi.new
 
+        queue = urls_with_config.dup
+        opts = multi_options.dup
+
         # maintain a sane number of easy handles
-        multi_options[:max_connects] = max_connects = multi_options.key?(:max_connects) ? multi_options[:max_connects] : 10
+        max_connects = opts.key?(:max_connects) ? opts[:max_connects] : 10
+        unless max_connects.is_a?(Integer) && max_connects > 0
+          raise ArgumentError, "max_connects must be a positive integer"
+        end
+        opts[:max_connects] = max_connects
 
         free_handles = [] # keep a list of free easy handles
 
         # configure the multi handle
-        multi_options.each { |k,v| m.send("#{k}=", v) }
+        opts.each { |k,v| m.public_send("#{k}=", v) }
         callbacks = [:on_progress,:on_debug,:on_failure,:on_success,:on_redirect,:on_missing,:on_body,:on_header]
 
         add_free_handle = proc do|conf, easy|
@@ -114,14 +121,18 @@ module Curl
           headers = c.delete(:headers)
           internal_info = c.delete(:__curb_internal_info)
 
-          easy    = Curl::Easy.new if easy.nil?
+          if easy.nil?
+            easy = Curl::Easy.new
+          else
+            easy.reset
+          end
 
           easy.url = url
 
           # assign callbacks
           callbacks.each do |cb|
             cbproc = c.delete(cb)
-            easy.send(cb,&cbproc) if cbproc
+            easy.public_send(cb,&cbproc) if cbproc
           end
 
           case method
@@ -147,7 +158,7 @@ module Curl
           # use the remaining options as specific configuration to the easy handle
           # bad options should raise an undefined method error
           #
-          c.each { |k,v| easy.send("#{k}=",v) }
+          c.each { |k,v| easy.public_send("#{k}=",v) }
 
           easy.on_complete {|curl|
             free_handles << curl
@@ -163,27 +174,31 @@ module Curl
         end
 
         max_connects.times do
-          conf = urls_with_config.pop
+          conf = queue.pop
           add_free_handle.call(conf, nil) if conf
-          break if urls_with_config.empty?
+          break if queue.empty?
         end
 
         consume_free_handles = proc do
           # as we idle consume free handles
-          if urls_with_config.size > 0 && free_handles.size > 0
+          while !queue.empty? && !free_handles.empty?
             easy = free_handles.pop
-            conf = urls_with_config.pop
+            conf = queue.pop
             add_free_handle.call(conf, easy) if conf
           end
         end
 
         begin
-          if urls_with_config.empty?
-            m.perform
+          if queue.empty?
+            m.perform unless m.idle?
           else
-            until urls_with_config.empty?
-              m.perform do
-                consume_free_handles.call
+            until queue.empty? && m.idle?
+              if queue.empty?
+                m.perform
+              else
+                m.perform do
+                  consume_free_handles.call
+                end
               end
               consume_free_handles.call
             end
@@ -217,7 +232,9 @@ module Curl
         seen_download_paths = {}
         download_infos = []
 
-        if Curl.download_options_hash?(download_paths) && download_options.empty?
+        if download_paths.is_a?(Hash) && (download_paths.empty? || !download_paths.keys.all? { |k| k.is_a?(Integer) })
+          raise ArgumentError, "download options specified twice" unless download_options.nil? || download_options.empty?
+
           download_options = download_paths
           download_paths = nil
         end

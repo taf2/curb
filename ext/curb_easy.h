@@ -81,6 +81,7 @@ typedef struct {
   long max_send_speed_large;
   long max_recv_speed_large;
   long ssl_version;
+  long ssl_verify_host;
   long use_ssl;
   long ftp_filemethod;
   long http_version;
@@ -91,7 +92,6 @@ typedef struct {
   char proxy_tunnel;
   char fetch_file_time;
   char ssl_verify_peer;
-  char ssl_verify_host;
   char header_in_body;
   char use_netrc;
   char follow_location;
@@ -108,6 +108,8 @@ typedef struct {
   char allow_proxy;
   char allow_unix_socket;
   char forbid_reuse_set;
+  char network_allowed_hosts_set;
+  char network_allowed_cidr_rules_set;
   unsigned int native_active;
   long forbid_reuse;
 

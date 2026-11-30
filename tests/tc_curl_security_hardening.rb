@@ -341,6 +341,7 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     'header NUL' => ->(easy) { easy.headers['X-User'] = "alice\0X-Injected: yes" },
     'useragent' => ->(easy) { easy.useragent = "ua\r\nX-Injected: yes" },
     'cookies' => ->(easy) { easy.cookies = "a=1\r\nX-Injected: yes" },
+    'encoding' => ->(easy) { easy.encoding = "gzip\r\nX-Injected: yes" },
   }.freeze
 
   def test_crlf_in_request_headers_is_rejected
@@ -382,5 +383,212 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     assert_include headers, 'X-User: alice'
     assert_include headers, 'User-Agent: curb-test/1.0'
     assert_empty headers.grep(/\AAccept:/i)
+  end
+
+  def test_crlf_in_range_and_ftp_commands_is_rejected
+    easy = Curl::Easy.new('http://198.51.100.1/')
+    assert_raise(ArgumentError) { easy.setopt(Curl::CURLOPT_RANGE, "0-10\r\nX-Injected: yes") }
+
+    easy.ftp_commands = ["NOOP\r\nDELE secret"]
+    assert_raise(ArgumentError) { easy.__send__(:__curb_native_setup!) }
+  end
+
+  # --- ssl_verify_host hardening -------------------------------------------
+
+  def test_ssl_verify_host_true_uses_value_two_and_rejects_truncating_integers
+    easy = Curl::Easy.new('https://198.51.100.1/')
+    easy.ssl_verify_host = false
+    assert_equal false, easy.ssl_verify_host?
+
+    easy.ssl_verify_host = true
+    assert_equal 2, easy.ssl_verify_host
+    assert_equal true, easy.ssl_verify_host?
+
+    easy.ssl_verify_host = 1
+    assert_equal 2, easy.ssl_verify_host
+    assert_equal true, easy.ssl_verify_host?
+
+    assert_raise(ArgumentError) { easy.ssl_verify_host = 256 }
+    assert_raise(ArgumentError) { easy.ssl_verify_host = -1 }
+    assert_equal 2, easy.ssl_verify_host
+
+    # Setup must succeed when re-enabling verification after false.
+    easy.__send__(:__curb_native_setup!)
+  end
+
+  # --- CURLOPT_PROTOCOLS_STR error check -----------------------------------
+
+  def test_invalid_protocols_str_raises_and_does_not_bypass_public_file_block
+    omit('CURLOPT_PROTOCOLS_STR not supported by this libcurl') unless Curl.const_defined?(:CURLOPT_PROTOCOLS_STR)
+    require_public_network_policy!
+
+    easy = Curl::Easy.new($TEST_URL)
+    easy.network_policy = :public
+
+    assert_raise(Curl::Err::UnsupportedProtocolError, Curl::Err::BadFunctionArgumentError) do
+      easy.setopt(Curl::CURLOPT_PROTOCOLS_STR, 'bogus_invalid_proto')
+    end
+
+    assert_raise(Curl::Err::UnsafeDestinationError) do
+      easy.perform
+    end
+  end
+
+  # --- empty allowlists fail closed ----------------------------------------
+
+  def test_empty_allowed_hosts_blocks_connections
+    port, log = scripted_server { |_| ok_response }
+    easy = Curl::Easy.new("http://127.0.0.1:#{port}/")
+    easy.allowed_hosts = []
+
+    assert_equal [], easy.allowed_hosts
+    assert_raise(Curl::Err::UnsafeDestinationError) { easy.perform }
+    assert_empty drain(log)
+  end
+
+  def test_empty_allowed_cidrs_blocks_public_connections
+    require_public_network_policy!
+    easy = Curl::Easy.new('http://1.1.1.1/')
+    easy.network_policy = :public
+    easy.allowed_cidrs = []
+    easy.connect_timeout_ms = 50
+
+    assert_equal [], easy.allowed_cidrs
+    assert_raise(Curl::Err::UnsafeDestinationError) { easy.perform }
+    assert_match(/outside allowed CIDR ranges/, easy.unsafe_destination_error)
+  end
+
+  # --- put_data= type safety and chunked IO handling -----------------------
+
+  def test_put_data_rejects_non_hash_headers_without_crashing
+    easy = Curl::Easy.new('http://127.0.0.1:1/')
+    easy.headers = 123
+
+    assert_raise(RuntimeError) { easy.put_data = 'payload' }
+  end
+
+  def test_put_data_with_preset_transfer_encoding_sends_full_body
+    require 'stringio'
+    received = Queue.new
+    server = TCPServer.new('127.0.0.1', 0)
+    @servers << server
+    Thread.new do
+      client = server.accept
+      begin
+        data = +''
+        data << client.readpartial(4096) until data.include?("\r\n\r\n")
+        if data =~ /transfer-encoding:\s*chunked/i
+          data << client.readpartial(4096) until data.include?("0\r\n\r\n")
+        end
+        received << data
+        client.write(ok_response('stored'))
+      rescue IOError, SystemCallError
+        nil
+      ensure
+        client.close
+      end
+    end
+
+    easy = Curl::Easy.new("http://127.0.0.1:#{server.addr[1]}/upload")
+    easy.headers['Transfer-Encoding'] = 'chunked'
+    easy.put_data = StringIO.new('chunked-body-payload')
+    easy.perform
+
+    assert_equal 200, easy.response_code
+    raw_request = received.pop
+    assert_match(/chunked-body-payload/, raw_request)
+  end
+
+  # --- Curl::Easy#status header spoofing and HTTP/2 ------------------------
+
+  def test_status_ignores_spoofed_status_lines_inside_headers_and_handles_http2
+    spoofed = Curl::Easy.new
+    spoofed.define_singleton_method(:header_str) do
+      "HTTP/1.1 403 Forbidden\r\nX-Note: HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    end
+    assert_equal '403 Forbidden', spoofed.status
+
+    http2 = Curl::Easy.new
+    http2.define_singleton_method(:header_str) do
+      "HTTP/2 200\r\ncontent-length: 0\r\n\r\n"
+    end
+    assert_equal '200', http2.status
+  end
+
+  # --- Curl::Multi.http handle isolation, public_send, and validation ------
+
+  def test_multi_http_resets_reused_handles_and_rejects_private_setters
+    port, log = scripted_server { |_| ok_response }
+    urls = [
+      { :url => "http://127.0.0.1:#{port}/second", :method => :get },
+      { :url => "http://127.0.0.1:#{port}/first", :method => :get, :headers => { 'Authorization' => 'Bearer secret' } }
+    ]
+    original_urls = urls.dup
+    multi_opts = { :max_connects => 1 }
+
+    Curl::Multi.http(urls, multi_opts) { |_easy, code, _method| assert_equal 200, code }
+
+    assert_equal original_urls, urls, 'Curl::Multi.http should not mutate caller urls array'
+    entries = drain(log)
+    assert_equal 2, entries.length
+    first_req = entries.find { |path, _| path == '/first' }
+    second_req = entries.find { |path, _| path == '/second' }
+    assert_include first_req.last, 'Authorization: Bearer secret'
+    assert_empty second_req.last.grep(/\Aauthorization:/i), 'Authorization header must not leak to reused handle'
+
+    assert_raise(NoMethodError) do
+      Curl::Multi.http([{ :url => "http://127.0.0.1:#{port}/", :__curb_allow_proxy => true }])
+    end
+
+    assert_raise(ArgumentError) do
+      Curl::Multi.http([{ :url => "http://127.0.0.1:#{port}/" }], { :max_connects => 0 })
+    end
+    assert_raise(ArgumentError) do
+      Curl::Multi.http([{ :url => "http://127.0.0.1:#{port}/" }], { :max_connects => -1 })
+    end
+  end
+
+  # --- download unknown options must not silently drop :download_dir -------
+
+  def test_download_rejects_unknown_option_keys_instead_of_dropping_download_dir
+    port, _log = scripted_server { |_| ok_response('data') }
+    url = "http://127.0.0.1:#{port}/target.txt"
+
+    Dir.mktmpdir('curb-dl-cwd-') do |cwd|
+      Dir.mktmpdir('curb-dl-safe-') do |safe_dir|
+        Dir.chdir(cwd) do
+          assert_raise(ArgumentError) do
+            Curl::Multi.download([url], {}, {}, { :download_dir => safe_dir, :unknown_opt => true })
+          end
+          assert_empty Dir.children(cwd), 'must not silently fall back to writing in CWD'
+          assert_empty Dir.children(safe_dir)
+
+          assert_raise(ArgumentError) do
+            Curl::Easy.download(url, { :download_dir => safe_dir, :unknown_opt => true })
+          end
+          assert_empty Dir.children(cwd), 'must not treat options hash as a filename'
+          assert_empty Dir.children(safe_dir)
+        end
+      end
+    end
+  end
+
+  # --- Curl::Multi#pipeline= return value & proxy auth constants -----------
+
+  def test_multi_pipeline_setter_returns_ruby_value
+    multi = Curl::Multi.new
+    assert_equal true, multi.__send__(:pipeline=, true)
+    assert_equal false, multi.__send__(:pipeline=, false)
+  ensure
+    multi.close if multi
+  end
+
+  def test_proxy_username_and_password_constants_are_distinct
+    if Curl.const_defined?(:CURLOPT_PROXYUSERNAME)
+      assert_not_equal Curl::CURLOPT_PASSWORD, Curl::CURLOPT_PROXYUSERNAME
+    end
+    if Curl.const_defined?(:CURLOPT_PROXYPASSWORD)
+      assert_not_equal Curl::CURLOPT_PASSWORD, Curl::CURLOPT_PROXYPASSWORD
+    end
   end
 end
