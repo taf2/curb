@@ -14,6 +14,9 @@ module Curl
       false
     end
 
+    EASY_CALLBACKS = [:on_progress, :on_debug, :on_failure, :on_success, :on_redirect, :on_missing, :on_body, :on_header].freeze
+    private_constant :EASY_CALLBACKS
+
     class << self
       # call-seq:
       #   Curl::Multi.get(['url1','url2','url3','url4','url5'], :follow_location => true) do|easy|
@@ -112,7 +115,6 @@ module Curl
 
         # configure the multi handle
         opts.each { |k,v| m.public_send("#{k}=", v) }
-        callbacks = [:on_progress,:on_debug,:on_failure,:on_success,:on_redirect,:on_missing,:on_body,:on_header]
 
         add_free_handle = proc do|conf, easy|
           c       = conf.dup # avoid being destructive to input
@@ -130,7 +132,7 @@ module Curl
           easy.url = url
 
           # assign callbacks
-          callbacks.each do |cb|
+          EASY_CALLBACKS.each do |cb|
             cbproc = c.delete(cb)
             easy.public_send(cb,&cbproc) if cbproc
           end
@@ -226,8 +228,7 @@ module Curl
       #
       def download(urls,easy_options={},multi_options={},download_paths=nil,download_options={},&blk)
         errors = []
-        procs = []
-        files = []
+        files = {}
         urls_with_config = []
         seen_download_paths = {}
         download_infos = []
@@ -269,19 +270,19 @@ module Curl
         download_infos.each do |info|
           info[:file] ||= Curl.open_safe_download_output(info[:path], :overwrite => info[:overwrite])
           file = info[:file]
-          procs << (lambda {|data| file.write data; data.size })
-          files << file
+          body_proc = lambda {|data| file.write data; data.size }
+          files[file.object_id] = file
 
           if info[:urlcfg].is_a?(Hash)
-            urls_with_config << info[:urlcfg].merge({:on_body => procs.last, :__curb_internal_info => info}.merge(easy_options))
+            urls_with_config << info[:urlcfg].merge({:on_body => body_proc, :__curb_internal_info => info}.merge(easy_options))
           else
-            urls_with_config << {:url => info[:url], :on_body => procs.last, :method => :get, :__curb_internal_info => info}.merge(easy_options)
+            urls_with_config << {:url => info[:url], :on_body => body_proc, :method => :get, :__curb_internal_info => info}.merge(easy_options)
           end
         end
 
         finalize_download = lambda do |curl, info|
           file = info[:file]
-          files.reject!{|f| f == file }
+          files.delete(file.object_id)
 
           if curl.last_result != 0
             begin
@@ -320,7 +321,7 @@ module Curl
 
       ensure
         pending_exception = $!
-        files.each {|f|
+        files.each_value {|f|
           begin
             if f.is_a?(Curl::SafeDownloadOutput)
               f.close(false)
@@ -454,17 +455,18 @@ module Curl
 
     def perform(&block)
       safety_config_active = !Curl.__send__(:ractor_local_state)[:safety_config].nil?
-      signatures = __curb_native_safety_signatures
+      signatures = defined?(@__curb_native_safety_signatures) ? @__curb_native_safety_signatures : nil
 
       requests.each_value do |easy|
         # An easy added with no safety state recorded no signature. If it is
         # still unconstrained its signature would be unchanged, so there is
         # nothing to apply and no need to re-run native setup.
-        next if !safety_config_active && !signatures.key?(easy.object_id) &&
+        next if !safety_config_active && (signatures.nil? || !signatures.key?(easy.object_id)) &&
                 __curb_safety_unconstrained?(easy)
 
         Curl.__send__(:apply_safety!, easy)
         signature = __curb_safety_signature_for(easy)
+        signatures ||= __curb_native_safety_signatures
         if signatures[easy.object_id] != signature
           easy.__send__(:__curb_native_setup!)
           signatures[easy.object_id] = signature
@@ -495,7 +497,7 @@ module Curl
       return self if !requests[easy.object_id]
       _remove(easy)
       requests.delete(easy.object_id)
-      __curb_native_safety_signatures.delete(easy.object_id)
+      @__curb_native_safety_signatures.delete(easy.object_id) if defined?(@__curb_native_safety_signatures) && @__curb_native_safety_signatures
       self
     end
 

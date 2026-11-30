@@ -37,25 +37,70 @@
 
 extern VALUE mCurl;
 
-static VALUE idCall;
-static VALUE idJoin;
+static ID idCall;
+static ID idJoin;
+static ID idRead;
+static ID idSeek;
+static ID idToS;
+static ID idToI;
+static ID idPerform;
+static ID idDup;
+static ID idStat;
+static ID idSize;
 static VALUE rbstrAmp;
 static ID idNetworkPolicyNone;
 static ID idNetworkPolicyPublic;
+
+/* Pre-interned option hash keys (Symbols) for hot paths */
+static VALUE sym_url;
+static VALUE sym_doh_url;
+static VALUE sym_dns_servers;
+static VALUE sym_allowed_hosts;
+static VALUE sym_allowed_cidrs;
+static VALUE sym_interface_hm;
+static VALUE sym_username;
+static VALUE sym_password;
+static VALUE sym_userpwd;
+static VALUE sym_proxy_url;
+static VALUE sym_proxypwd;
+static VALUE sym_noproxy;
+static VALUE sym_body_proc;
+static VALUE sym_body_data;
+static VALUE sym_header_proc;
+static VALUE sym_header_data;
+static VALUE sym_encoding;
+static VALUE sym_progress_proc;
+static VALUE sym_debug_proc;
+static VALUE sym_upload;
+static VALUE sym_cookiejar;
+static VALUE sym_cookiefile;
+static VALUE sym_cookies;
+static VALUE sym_cert;
+static VALUE sym_certtype;
+static VALUE sym_certpassword;
+static VALUE sym_cert_key;
+static VALUE sym_cacert;
+static VALUE sym_useragent;
+static VALUE sym_headers;
+static VALUE sym_proxy_headers;
+static VALUE sym_ftp_commands;
+static VALUE sym_resolve;
+static VALUE sym_connect_to;
+static VALUE sym_postdata_buffer;
+static VALUE sym_stderr_io;
+
+/* Frozen strings reused in put_data= */
+static VALUE str_content_length;
+static VALUE str_expect;
+static VALUE str_transfer_encoding;
+static VALUE str_empty;
+static VALUE str_chunked;
 
 #ifdef RDOC_NEVER_DEFINED
   mCurl = rb_define_module("Curl");
 #endif
 
 VALUE cCurlEasy;
-
-/* Internal wrapper type for passing pointers through rb_iterate callbacks.
- * No mark/free needed - these are temporary wrappers that don't own memory. */
-static const rb_data_type_t curl_slist_ptr_type = {
-  "curl_slist_ptr_wrapper",
-  { NULL, NULL, NULL },
-  NULL, NULL, 0
-};
 
 // for Ruby 1.8
 #ifndef HAVE_RB_IO_STDIO_FILE
@@ -498,7 +543,7 @@ static void curb_prepare_network_allowed_hosts(ruby_curl_easy *rbce) {
 
   curb_clear_network_allowed_hosts(rbce);
 
-  hosts = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_hosts"));
+  hosts = rb_hash_aref(rbce->opts, sym_allowed_hosts);
   if (NIL_P(hosts)) return;
 
   rbce->network_allowed_hosts_set = 1;
@@ -538,7 +583,7 @@ static void curb_prepare_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
 
   curb_clear_network_allowed_cidr_rules(rbce);
 
-  cidrs = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_cidrs"));
+  cidrs = rb_hash_aref(rbce->opts, sym_allowed_cidrs);
   if (NIL_P(cidrs)) return;
 
   rbce->network_allowed_cidr_rules_set = 1;
@@ -966,14 +1011,8 @@ static int curl_seek_fail_result(void) {
 }
 
 static int ruby_curl_easy_body_limit_exceeded(ruby_curl_easy *rbce, size_t total) {
-  VALUE max_body_bytes = rb_easy_get("max_body_bytes");
-  curl_off_t limit;
+  curl_off_t limit = rbce->max_body_bytes;
 
-  if (NIL_P(max_body_bytes)) {
-    return 0;
-  }
-
-  limit = (curl_off_t)NUM2LL(max_body_bytes);
   if (limit <= 0) {
     return 0;
   }
@@ -1001,7 +1040,7 @@ struct default_write_args {
   char *stream;
   size_t total;
   size_t written;
-  const char *opt_key;
+  VALUE opt_key;
   int check_body_limit;
   long initial_capa;
 };
@@ -1016,9 +1055,10 @@ static VALUE default_write_handler_protected(VALUE argp) {
     return Qnil;
   }
 
-  out = rb_easy_get(args->opt_key);
+  out = rb_hash_aref(rbce->opts, args->opt_key);
   if (NIL_P(out)) {
-    out = rb_easy_set(args->opt_key, rb_str_buf_new(args->initial_capa));
+    out = rb_str_buf_new(args->initial_capa);
+    rb_hash_aset(rbce->opts, args->opt_key, out);
   }
   rb_str_buf_cat(out, args->stream, (long)args->total);
   args->written = args->total;
@@ -1032,7 +1072,7 @@ static size_t default_body_handler(char *stream,
                                    void *userdata) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)userdata;
   struct default_write_args args = {
-    rbce, stream, size * nmemb, 0, "body_data", 1, CURB_DEFAULT_BODY_BUFFER_CAPA
+    rbce, stream, size * nmemb, 0, sym_body_data, 1, CURB_DEFAULT_BODY_BUFFER_CAPA
   };
   int state = 0;
 
@@ -1051,7 +1091,7 @@ static size_t default_header_handler(char *stream,
                                      void *userdata) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)userdata;
   struct default_write_args args = {
-    rbce, stream, size * nmemb, 0, "header_data", 0, CURB_DEFAULT_HEADER_BUFFER_CAPA
+    rbce, stream, size * nmemb, 0, sym_header_data, 0, CURB_DEFAULT_HEADER_BUFFER_CAPA
   };
   int state = 0;
 
@@ -1074,7 +1114,7 @@ static VALUE read_data_handler_protected(VALUE argp) {
   struct read_handler_args *args = (struct read_handler_args *)argp;
   ruby_curl_easy *rbce = args->rbce;
   size_t read_bytes = args->read_bytes;
-  VALUE upload = rb_easy_get("upload");
+  VALUE upload = rb_hash_aref(rbce->opts, sym_upload);
   VALUE stream;
 
   if (NIL_P(upload)) {
@@ -1084,8 +1124,8 @@ static VALUE read_data_handler_protected(VALUE argp) {
 
   stream = ruby_curl_upload_stream_get(upload);
 
-  if (rb_respond_to(stream, rb_intern("read"))) {
-    VALUE str = rb_funcall(stream, rb_intern("read"), 1, ULONG2NUM((unsigned long)read_bytes));
+  if (rb_respond_to(stream, idRead)) {
+    VALUE str = rb_funcall(stream, idRead, 1, ULONG2NUM((unsigned long)read_bytes));
     if (!NIL_P(str)) {
       size_t str_len;
       StringValue(str);
@@ -1101,7 +1141,7 @@ static VALUE read_data_handler_protected(VALUE argp) {
     } else {
       args->result = 0;
     }
-  } else if (rb_respond_to(stream, rb_intern("to_s"))) {
+  } else if (rb_respond_to(stream, idToS)) {
     ruby_curl_upload *rbcu;
     VALUE str;
     size_t len;
@@ -1109,7 +1149,7 @@ static VALUE read_data_handler_protected(VALUE argp) {
     char *str_ptr;
 
     TypedData_Get_Struct(upload, ruby_curl_upload, &ruby_curl_upload_data_type, rbcu);
-    str = rb_funcall(stream, rb_intern("to_s"), 0);
+    str = rb_funcall(stream, idToS, 0);
     StringValue(str);
 
     len = (size_t)RSTRING_LEN(str);
@@ -1166,7 +1206,7 @@ struct seek_handler_args {
 static VALUE seek_data_handler_protected(VALUE argp) {
   struct seek_handler_args *args = (struct seek_handler_args *)argp;
   ruby_curl_easy *rbce = args->rbce;
-  VALUE upload = rb_easy_get("upload");
+  VALUE upload = rb_hash_aref(rbce->opts, sym_upload);
   VALUE stream;
 
   if (NIL_P(upload)) {
@@ -1176,8 +1216,8 @@ static VALUE seek_data_handler_protected(VALUE argp) {
 
   stream = ruby_curl_upload_stream_get(upload);
 
-  if (rb_respond_to(stream, rb_intern("seek"))) {
-    rb_funcall(stream, rb_intern("seek"), 2, LL2NUM(args->offset), INT2NUM(args->origin));
+  if (rb_respond_to(stream, idSeek)) {
+    rb_funcall(stream, idSeek, 2, LL2NUM(args->offset), INT2NUM(args->origin));
     args->result = 0;
   } else {
     ruby_curl_upload *rbcu;
@@ -1230,7 +1270,7 @@ struct proc_data_call_args {
   char *stream;
   size_t size;
   size_t nmemb;
-  const char *opt_key;
+  VALUE opt_key;
   int check_body_limit;
   size_t written;
 };
@@ -1245,7 +1285,7 @@ static VALUE call_proc_data_handler_wrapped(VALUE argp) {
     return Qnil;
   }
 
-  proc = rb_easy_get(args->opt_key);
+  proc = rb_hash_aref(rbce->opts, args->opt_key);
   args->written = proc_data_handler(args->stream, args->size, args->nmemb, proc);
   return Qnil;
 }
@@ -1255,7 +1295,7 @@ static size_t proc_data_handler_body(char *stream,
                                      size_t nmemb,
                                      ruby_curl_easy *rbce)
 {
-  struct proc_data_call_args args = { rbce, stream, size, nmemb, "body_proc", 1, 0 };
+  struct proc_data_call_args args = { rbce, stream, size, nmemb, sym_body_proc, 1, 0 };
   int state = 0;
 
   protect_easy_callback(rbce, call_proc_data_handler_wrapped, (VALUE)&args, 1, &state);
@@ -1270,7 +1310,7 @@ static size_t proc_data_handler_header(char *stream,
                                        size_t nmemb,
                                        ruby_curl_easy *rbce)
 {
-  struct proc_data_call_args args = { rbce, stream, size, nmemb, "header_proc", 0, 0 };
+  struct proc_data_call_args args = { rbce, stream, size, nmemb, sym_header_proc, 0, 0 };
   int state = 0;
 
   protect_easy_callback(rbce, call_proc_data_handler_wrapped, (VALUE)&args, 1, &state);
@@ -1294,7 +1334,7 @@ struct progress_call_args {
 static VALUE call_progress_handler_protected(VALUE argp) {
   struct progress_call_args *args = (struct progress_call_args *)argp;
   ruby_curl_easy *rbce = args->rbce;
-  VALUE proc = rb_easy_get("progress_proc");
+  VALUE proc = rb_hash_aref(rbce->opts, sym_progress_proc);
   VALUE procret;
 
   if (NIL_P(proc)) {
@@ -1342,7 +1382,7 @@ struct xferinfo_call_args {
 static VALUE call_xferinfo_handler_protected(VALUE argp) {
   struct xferinfo_call_args *args = (struct xferinfo_call_args *)argp;
   ruby_curl_easy *rbce = args->rbce;
-  VALUE proc = rb_easy_get("progress_proc");
+  VALUE proc = rb_hash_aref(rbce->opts, sym_progress_proc);
   VALUE procret;
 
   if (NIL_P(proc)) {
@@ -1386,7 +1426,7 @@ struct debug_call_args {
 static VALUE call_debug_handler_protected(VALUE argp) {
   struct debug_call_args *args = (struct debug_call_args *)argp;
   ruby_curl_easy *rbce = args->rbce;
-  VALUE proc = rb_easy_get("debug_proc");
+  VALUE proc = rb_hash_aref(rbce->opts, sym_debug_proc);
 
   if (!NIL_P(proc)) {
     rb_funcall(proc, idCall, 2, INT2NUM(args->type), rb_str_new(args->data, (long)args->data_len));
@@ -1780,6 +1820,7 @@ static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
   rbce->native_active = 0;
   rbce->forbid_reuse = 0;
   rbce->callback_error = Qnil;
+  rbce->max_body_bytes = 0;
   rbce->last_result = 0;
 }
 
@@ -2036,7 +2077,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
 #endif
 
   if (rbce->opts != Qnil) {
-    newrbce->opts = rb_funcall(rbce->opts, rb_intern("dup"), 0);
+    newrbce->opts = rb_funcall(rbce->opts, idDup, 0);
   }
 
   if (newrbce->opts != Qnil) {
@@ -2619,45 +2660,45 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
     rb_raise(rb_eRuntimeError, "Must set headers as a HASH to modify the headers in an PUT request");
   }
 
-  if (!NIL_P(data) && !rb_respond_to(data, rb_intern("read"))) {
-    if (rb_respond_to(data, rb_intern("to_s"))) {
+  if (!NIL_P(data) && !rb_respond_to(data, idRead)) {
+    if (rb_respond_to(data, idToS)) {
       upload_stream = rb_obj_as_string(data);
     } else {
       rb_raise(rb_eRuntimeError, "PUT data must respond to read or to_s");
     }
   }
 
-  headers = rb_easy_get("headers");
+  headers = rb_hash_aref(rbce->opts, sym_headers);
   if( headers == Qnil ) {
     headers = rb_hash_new();
   }
 
-  if (!NIL_P(data) && rb_respond_to(data, rb_intern("read"))) {
+  if (!NIL_P(data) && rb_respond_to(data, idRead)) {
     VALUE stat = Qnil;
-    VALUE content_length = rb_hash_aref(headers, rb_str_new2("Content-Length"));
-    if (rb_respond_to(data, rb_intern("stat"))) {
-      stat = rb_funcall(data, rb_intern("stat"), 0);
+    VALUE content_length = rb_hash_aref(headers, str_content_length);
+    if (rb_respond_to(data, idStat)) {
+      stat = rb_funcall(data, idStat, 0);
     }
     if (!NIL_P(stat) && stat != Qfalse && NIL_P(content_length)) {
       VALUE size;
-      if (rb_hash_aref(headers, rb_str_new2("Expect")) == Qnil) {
-        rb_hash_aset(headers, rb_str_new2("Expect"), rb_str_new2(""));
+      if (rb_hash_aref(headers, str_expect) == Qnil) {
+        rb_hash_aset(headers, str_expect, str_empty);
       }
-      size = rb_funcall(stat, rb_intern("size"), 0);
+      size = rb_funcall(stat, idSize, 0);
       infile_size = size;
     }
-    else if (NIL_P(content_length) && rb_hash_aref(headers, rb_str_new2("Transfer-Encoding")) == Qnil) {
-      rb_hash_aset(headers, rb_str_new2("Transfer-Encoding"), rb_str_new2("chunked"));
+    else if (NIL_P(content_length) && rb_hash_aref(headers, str_transfer_encoding) == Qnil) {
+      rb_hash_aset(headers, str_transfer_encoding, str_chunked);
     }
     else if (RTEST(content_length)) {
-      VALUE size = rb_funcall(content_length, rb_intern("to_i"), 0);
+      VALUE size = rb_funcall(content_length, idToI, 0);
       infile_size = size;
     }
   }
-  else if (!NIL_P(data) && rb_respond_to(data, rb_intern("to_s"))) {
+  else if (!NIL_P(data) && rb_respond_to(data, idToS)) {
     infile_size = LONG2NUM(RSTRING_LEN(upload_stream));
-    if( rb_hash_aref(headers, rb_str_new2("Expect")) == Qnil ) {
-      rb_hash_aset(headers, rb_str_new2("Expect"), rb_str_new2(""));
+    if( rb_hash_aref(headers, str_expect) == Qnil ) {
+      rb_hash_aset(headers, str_expect, str_empty);
     }
   }
   else if (NIL_P(data)) {
@@ -2852,7 +2893,7 @@ static VALUE ruby_curl_easy_allowed_cidrs_get(VALUE self) {
   VALUE cidrs;
 
   rbce = ruby_curl_easy_get_handle(self);
-  cidrs = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_cidrs"));
+  cidrs = rb_hash_aref(rbce->opts, sym_allowed_cidrs);
 
   return curb_dup_string_array(cidrs);
 }
@@ -2888,7 +2929,7 @@ static VALUE ruby_curl_easy_allowed_hosts_get(VALUE self) {
   VALUE hosts;
 
   rbce = ruby_curl_easy_get_handle(self);
-  hosts = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_hosts"));
+  hosts = rb_hash_aref(rbce->opts, sym_allowed_hosts);
 
   return curb_dup_string_array(hosts);
 }
@@ -4231,10 +4272,17 @@ static void curb_check_header_line(VALUE str, const char *what) {
   curb_check_header_line_len(RSTRING_PTR(str), RSTRING_LEN(str), what);
 }
 
-/* A String for the option stored under key, converting like rb_easy_get_str. */
-static VALUE curb_easy_opt_string(ruby_curl_easy *rbce, const char *key) {
-  VALUE value = rb_hash_aref(rbce->opts, rb_easy_hkey(key));
+/* A String for the option stored under pre-interned sym_key. */
+static VALUE curb_easy_opt_string_sym(ruby_curl_easy *rbce, VALUE sym_key) {
+  VALUE value = rb_hash_aref(rbce->opts, sym_key);
+  if (NIL_P(value)) return Qnil;
   return RB_TYPE_P(value, T_STRING) ? value : rb_str_to_str(value);
+}
+
+static const char *curb_opt_ptr(ruby_curl_easy *rbce, VALUE sym_key, VALUE *keepalive) {
+  VALUE value = curb_easy_opt_string_sym(rbce, sym_key);
+  *keepalive = value;
+  return NIL_P(value) ? NULL : RSTRING_PTR(value);
 }
 
 static int curb_slist_has_header(const struct curl_slist *list, const char *name) {
@@ -4249,139 +4297,155 @@ static int curb_slist_has_header(const struct curl_slist *list, const char *name
   return 0;
 }
 
-/***********************************************
- * This is an rb_iterate callback used to set up http headers.
- */
-static VALUE cb_each_http_header(VALUE header, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
+/* Format "name: value" (or "name:" when allow_empty_removal && val_len == 0)
+ * directly into a stack buffer (falling back to heap only for oversized lines)
+ * so building HTTP/proxy header slists allocates zero Ruby Strings. */
+static void curb_append_header_pair(struct curl_slist **list,
+                                    VALUE name_obj,
+                                    VALUE value_obj,
+                                    int allow_empty_removal,
+                                    const char *what,
+                                    const char *oom_msg) {
+  VALUE name = RB_TYPE_P(name_obj, T_STRING) ? name_obj : rb_obj_as_string(name_obj);
+  VALUE value = RB_TYPE_P(value_obj, T_STRING) ? value_obj : rb_obj_as_string(value_obj);
+  const char *nptr = RSTRING_PTR(name);
+  long nlen = RSTRING_LEN(name);
+  const char *vptr = RSTRING_PTR(value);
+  long vlen = RSTRING_LEN(value);
+  int empty_removal = allow_empty_removal && vlen == 0;
+  size_t sep_len = empty_removal ? 1 : 2;
+  size_t needed;
+  char stack_buf[512];
+  char *buf = stack_buf;
+  struct curl_slist *new_list;
+
+  curb_check_header_line_len(nptr, nlen, what);
+  curb_check_header_line_len(vptr, vlen, what);
+
+  needed = (size_t)nlen + sep_len + (size_t)vlen + 1;
+  if (needed > sizeof(stack_buf)) {
+    buf = ALLOC_N(char, needed);
+  }
+  memcpy(buf, nptr, (size_t)nlen);
+  buf[nlen] = ':';
+  if (!empty_removal) {
+    buf[nlen + 1] = ' ';
+    memcpy(buf + nlen + 2, vptr, (size_t)vlen);
+  }
+  buf[needed - 1] = '\0';
+
+  new_list = curl_slist_append(*list, buf);
+  if (buf != stack_buf) {
+    xfree(buf);
+  }
+  RB_GC_GUARD(name);
+  RB_GC_GUARD(value);
+
+  if (!new_list) {
+    rb_raise(rb_eNoMemError, "%s", oom_msg);
+  }
+  *list = new_list;
+}
+
+static void curb_append_header_line_obj(struct curl_slist **list,
+                                        VALUE obj,
+                                        int allow_empty_removal,
+                                        const char *what,
+                                        const char *oom_msg) {
+  if (RB_TYPE_P(obj, T_ARRAY)) {
+    curb_append_header_pair(list, rb_ary_entry(obj, 0), rb_ary_entry(obj, 1),
+                            allow_empty_removal, what, oom_msg);
+  } else {
+    VALUE line = RB_TYPE_P(obj, T_STRING) ? obj : rb_obj_as_string(obj);
+    StringValue(line);
+    curb_check_header_line(line, what);
+    struct curl_slist *new_list = curl_slist_append(*list, RSTRING_PTR(line));
+    RB_GC_GUARD(line);
+    if (!new_list) {
+      rb_raise(rb_eNoMemError, "%s", oom_msg);
+    }
+    *list = new_list;
+  }
+}
+
+struct header_hash_foreach_args {
   struct curl_slist **list;
-  VALUE header_str = Qnil;
+  int allow_empty_removal;
+  const char *what;
+  const char *oom_msg;
+};
 
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
+static int curb_header_hash_foreach_cb(VALUE key, VALUE val, VALUE arg) {
+  struct header_hash_foreach_args *a = (struct header_hash_foreach_args *)arg;
+  curb_append_header_pair(a->list, key, val, a->allow_empty_removal, a->what, a->oom_msg);
+  return ST_CONTINUE;
+}
 
-  //rb_p(header);
-
-  if (rb_type(header) == T_ARRAY) {
-    // we're processing a hash, header is [name, val]
-    VALUE name, value;
-
-    name = rb_obj_as_string(rb_ary_entry(header, 0));
-    value = rb_obj_as_string(rb_ary_entry(header, 1));
-    if (rb_str_strlen(value) == 0) { // removing the header e.g. Accept: with nothing trailing should remove it see: https://curl.se/libcurl/c/CURLOPT_HTTPHEADER.html
-      header_str = rb_str_plus(name, rb_str_new2(":"));
-    } else {
-      // This is a bit inefficient, but we don't want to be modifying
-      // the actual values in the original hash.
-      header_str = rb_str_plus(name, rb_str_new2(": "));
-      header_str = rb_str_plus(header_str, value);
+static void curb_append_headers_collection(struct curl_slist **list,
+                                           VALUE headers,
+                                           int allow_empty_removal,
+                                           const char *what,
+                                           const char *oom_msg) {
+  if (RB_TYPE_P(headers, T_HASH)) {
+    struct header_hash_foreach_args a = { list, allow_empty_removal, what, oom_msg };
+    rb_hash_foreach(headers, curb_header_hash_foreach_cb, (VALUE)&a);
+  } else if (RB_TYPE_P(headers, T_ARRAY)) {
+    long i;
+    for (i = 0; i < RARRAY_LEN(headers); i++) {
+      curb_append_header_line_obj(list, rb_ary_entry(headers, i), allow_empty_removal, what, oom_msg);
     }
   } else {
-    header_str = rb_obj_as_string(header);
+    curb_append_header_line_obj(list, headers, allow_empty_removal, what, oom_msg);
   }
-
-  //rb_p(header_str);
-
-  StringValue(header_str);
-  curb_check_header_line(header_str, "HTTP header");
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(header_str));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to header list");
-  }
-  *list = new_list;
-  return header_str;
 }
 
-/***********************************************
- * This is an rb_iterate callback used to set up http proxy headers.
- */
-static VALUE cb_each_http_proxy_header(VALUE proxy_header, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE proxy_header_str = Qnil;
+static void curb_append_cookie_header(struct curl_slist **list, VALUE cookies) {
+  const char *cptr = RSTRING_PTR(cookies);
+  long clen = RSTRING_LEN(cookies);
+  size_t needed = 8 + (size_t)clen + 1; /* "Cookie: " + cookies + '\0' */
+  char stack_buf[512];
+  char *buf = stack_buf;
+  struct curl_slist *new_list;
 
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  //rb_p(proxy_header);
-
-  if (rb_type(proxy_header) == T_ARRAY) {
-    // we're processing a hash, proxy header is [name, val]
-    VALUE name, value;
-
-    name = rb_obj_as_string(rb_ary_entry(proxy_header, 0));
-    value = rb_obj_as_string(rb_ary_entry(proxy_header, 1));
-
-    // This is a bit inefficient, but we don't want to be modifying
-    // the actual values in the original hash.
-    proxy_header_str = rb_str_plus(name, rb_str_new2(": "));
-    proxy_header_str = rb_str_plus(proxy_header_str, value);
-  } else {
-    proxy_header_str = rb_obj_as_string(proxy_header);
+  if (needed > sizeof(stack_buf)) {
+    buf = ALLOC_N(char, needed);
   }
+  memcpy(buf, "Cookie: ", 8);
+  memcpy(buf + 8, cptr, (size_t)clen);
+  buf[8 + clen] = '\0';
 
-  //rb_p(header_str);
+  new_list = curl_slist_append(*list, buf);
+  if (buf != stack_buf) {
+    xfree(buf);
+  }
+  RB_GC_GUARD(cookies);
 
-  StringValue(proxy_header_str);
-  curb_check_header_line(proxy_header_str, "HTTP proxy header");
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(proxy_header_str));
   if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to proxy header list");
+    rb_raise(rb_eNoMemError, "Failed to append to headers list");
   }
   *list = new_list;
-  return proxy_header_str;
 }
 
-/***********************************************
- * This is an rb_iterate callback used to set up ftp commands.
- */
-static VALUE cb_each_ftp_command(VALUE ftp_command, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE ftp_command_string;
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  ftp_command_string = rb_obj_as_string(ftp_command);
-  StringValue(ftp_command_string);
-  curb_check_header_line(ftp_command_string, "FTP command");
-  struct curl_slist *new_list = curl_slist_append(*list, StringValueCStr(ftp_command_string));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to FTP command list");
+static void curb_append_string_slist_array(struct curl_slist **list,
+                                           VALUE ary,
+                                           int check_crlf,
+                                           const char *what,
+                                           const char *oom_msg) {
+  long i;
+  for (i = 0; i < RARRAY_LEN(ary); i++) {
+    VALUE item = rb_ary_entry(ary, i);
+    VALUE str = RB_TYPE_P(item, T_STRING) ? item : rb_obj_as_string(item);
+    StringValue(str);
+    if (check_crlf) {
+      curb_check_header_line(str, what);
+    }
+    struct curl_slist *new_list = curl_slist_append(*list, RSTRING_PTR(str));
+    RB_GC_GUARD(str);
+    if (!new_list) {
+      rb_raise(rb_eNoMemError, "%s", oom_msg);
+    }
+    *list = new_list;
   }
-  *list = new_list;
-
-  return ftp_command_string;
-}
-
-/***********************************************
- * This is an rb_iterate callback used to set up the resolve list.
- */
-static VALUE cb_each_resolve(VALUE resolve, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE resolve_string;
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  resolve_string = rb_obj_as_string(resolve);
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(resolve_string));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to resolve list");
-  }
-  *list = new_list;
-
-  return resolve_string;
-}
-
-/***********************************************
- * This is an rb_iterate callback used to set up the connect-to list.
- */
-static VALUE cb_each_connect_to(VALUE connect_to, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE connect_to_string;
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  connect_to_string = rb_obj_as_string(connect_to);
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(connect_to_string));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to connect-to list");
-  }
-  *list = new_list;
-
-  return connect_to_string;
 }
 
 /***********************************************
@@ -4392,9 +4456,9 @@ static VALUE cb_each_connect_to(VALUE connect_to, VALUE wrap, int _c, const VALU
  */
 static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)arg;
-  // TODO this could do with a bit of refactoring...
   CURL *curl;
-  VALUE url, _url = rb_easy_get("url");
+  VALUE url, _url = rb_hash_aref(rbce->opts, sym_url);
+  VALUE opt_val = Qnil;
   struct curl_slist **hdrs = &(rbce->curl_headers);
   struct curl_slist **phdrs = &(rbce->curl_proxy_headers);
   struct curl_slist **cmds = &(rbce->curl_ftp_commands);
@@ -4416,18 +4480,26 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   curl_easy_setopt(curl, CURLOPT_URL, StringValuePtr(url));
 
 #ifdef HAVE_CURLOPT_DOH_URL
-  curl_easy_setopt(curl, CURLOPT_DOH_URL, rb_easy_nil("doh_url") ? NULL : rb_easy_get_str("doh_url"));
+  {
+    const char *doh_cstr = curb_opt_ptr(rbce, sym_doh_url, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_DOH_URL, doh_cstr);
+    RB_GC_GUARD(opt_val);
+  }
 #endif
 
 #ifdef HAVE_CURLOPT_DNS_SERVERS
-  if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC && !rb_easy_nil("dns_servers")) {
-    rb_raise(eCurlErrUnsafeDestination, "DNS server overrides are disabled by public network policy");
+  {
+    const char *dns_cstr = curb_opt_ptr(rbce, sym_dns_servers, &opt_val);
+    if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC && dns_cstr) {
+      rb_raise(eCurlErrUnsafeDestination, "DNS server overrides are disabled by public network policy");
+    }
+    curl_easy_setopt(curl, CURLOPT_DNS_SERVERS, dns_cstr);
+    RB_GC_GUARD(opt_val);
   }
-  curl_easy_setopt(curl, CURLOPT_DNS_SERVERS, rb_easy_nil("dns_servers") ? NULL : rb_easy_get_str("dns_servers"));
 #endif
 
 #ifdef CURB_HAVE_PREREQ_HOST_POLICY
-  if (!rb_easy_nil("allowed_hosts")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_allowed_hosts))) {
     curb_prepare_network_allowed_hosts(rbce);
     curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, curb_host_allowlist_prereq);
     curl_easy_setopt(curl, CURLOPT_PREREQDATA, rbce);
@@ -4474,102 +4546,106 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   }
 #ifdef HAVE_CURLOPT_DOH_URL
   /* After the CIDR rules above are prepared. */
-  if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC && !rb_easy_nil("doh_url")) {
-    curb_check_public_doh_url(rbce, rb_easy_get_str("doh_url"));
+  if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC) {
+    const char *doh_cstr = curb_opt_ptr(rbce, sym_doh_url, &opt_val);
+    if (doh_cstr) {
+      curb_check_public_doh_url(rbce, doh_cstr);
+      RB_GC_GUARD(opt_val);
+    }
   }
 #endif
 #endif
 
   // network stuff and auth
-  if (!rb_easy_nil("interface_hm")) {
-    curl_easy_setopt(curl, CURLOPT_INTERFACE, rb_easy_get_str("interface_hm"));
-  } else {
-    curl_easy_setopt(curl, CURLOPT_INTERFACE, NULL);
+  {
+    const char *iface = curb_opt_ptr(rbce, sym_interface_hm, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_INTERFACE, iface);
+    RB_GC_GUARD(opt_val);
   }
 
 #if defined(HAVE_CURLOPT_USERNAME) && defined(HAVE_CURLOPT_PASSWORD)
-  if (!rb_easy_nil("username")) {
-    curl_easy_setopt(curl, CURLOPT_USERNAME, rb_easy_get_str("username"));
-  } else {
-    curl_easy_setopt(curl, CURLOPT_USERNAME, NULL);
+  {
+    VALUE user_val = Qnil, pass_val = Qnil;
+    const char *uname = curb_opt_ptr(rbce, sym_username, &user_val);
+    const char *upass = curb_opt_ptr(rbce, sym_password, &pass_val);
+    const char *upwd = curb_opt_ptr(rbce, sym_userpwd, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_USERNAME, uname);
+    curl_easy_setopt(curl, CURLOPT_PASSWORD, upass);
+    if (upwd) {
+      curl_easy_setopt(curl, CURLOPT_USERPWD, upwd);
+    } else if (!uname && !upass) { /* don't set this even to NULL if we have set username and password */
+      curl_easy_setopt(curl, CURLOPT_USERPWD, NULL);
+    }
+    RB_GC_GUARD(user_val);
+    RB_GC_GUARD(pass_val);
+    RB_GC_GUARD(opt_val);
   }
-  if (!rb_easy_nil("password")) {
-    curl_easy_setopt(curl, CURLOPT_PASSWORD, rb_easy_get_str("password"));
-  }
-  else {
-    curl_easy_setopt(curl, CURLOPT_PASSWORD, NULL);
-  }
-#endif
-
-  if (!rb_easy_nil("userpwd")) {
-    curl_easy_setopt(curl, CURLOPT_USERPWD, rb_easy_get_str("userpwd"));
-#if defined(HAVE_CURLOPT_USERNAME) && defined(HAVE_CURLOPT_PASSWORD)
-  } else if (rb_easy_nil("username") && rb_easy_nil("password")) { /* don't set this even to NULL if we have set username and password */
 #else
-  } else {
-#endif
-    curl_easy_setopt(curl, CURLOPT_USERPWD, NULL);
+  {
+    const char *upwd = curb_opt_ptr(rbce, sym_userpwd, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_USERPWD, upwd);
+    RB_GC_GUARD(opt_val);
   }
+#endif
 
   if (public_policy_disables_proxy) {
     curl_easy_setopt(curl, CURLOPT_PROXY, "");
-  } else if (rb_easy_nil("proxy_url")) {
-    curl_easy_setopt(curl, CURLOPT_PROXY, NULL);
+    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, NULL);
   } else {
-    curl_easy_setopt(curl, CURLOPT_PROXY, rb_easy_get_str("proxy_url"));
-  }
+    const char *proxy = curb_opt_ptr(rbce, sym_proxy_url, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_PROXY, proxy);
+    RB_GC_GUARD(opt_val);
 
-  if (public_policy_disables_proxy) {
-    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, NULL);
-  } else if (rb_easy_nil("proxypwd")) {
-    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, NULL);
-  } else {
-    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, rb_easy_get_str("proxypwd"));
+    const char *ppwd = curb_opt_ptr(rbce, sym_proxypwd, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, ppwd);
+    RB_GC_GUARD(opt_val);
   }
 
 #ifdef HAVE_CURLOPT_NOPROXY
-  if (rb_easy_nil("noproxy")) {
-    curl_easy_setopt(curl, CURLOPT_NOPROXY, NULL);
-  } else {
-    curl_easy_setopt(curl, CURLOPT_NOPROXY, rb_easy_get_str("noproxy"));
+  {
+    const char *noproxy = curb_opt_ptr(rbce, sym_noproxy, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, noproxy);
+    RB_GC_GUARD(opt_val);
   }
 #endif
 
   // body/header procs
   rbce->downloaded_body_bytes = 0;
 
-  if (!rb_easy_nil("body_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_body_proc))) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, (curl_write_callback)&proc_data_handler_body);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, rbce);
     /* clear out the body_data if it was set */
-    rb_easy_del("body_data");
+    rb_hash_delete(rbce->opts, sym_body_data);
   } else {
-    rb_easy_set("body_data", rb_str_buf_new(CURB_DEFAULT_BODY_BUFFER_CAPA));
+    rb_hash_aset(rbce->opts, sym_body_data, rb_str_buf_new(CURB_DEFAULT_BODY_BUFFER_CAPA));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, (curl_write_callback)&default_body_handler);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, rbce);
   }
 
-  if (!rb_easy_nil("header_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_header_proc))) {
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, (curl_write_callback)&proc_data_handler_header);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, rbce);
     /* clear out the header_data if it was set */
-    rb_easy_del("header_data");
+    rb_hash_delete(rbce->opts, sym_header_data);
   } else {
-    rb_easy_set("header_data", rb_str_buf_new(CURB_DEFAULT_HEADER_BUFFER_CAPA));
+    rb_hash_aset(rbce->opts, sym_header_data, rb_str_buf_new(CURB_DEFAULT_HEADER_BUFFER_CAPA));
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, (curl_write_callback)&default_header_handler);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, rbce);
   }
 
   /* encoding */
-  if (!rb_easy_nil("encoding")) {
-    VALUE encoding = curb_easy_opt_string(rbce, "encoding");
-    curb_check_header_line(encoding, "Accept-Encoding header");
-    curl_easy_setopt(curl, CURLOPT_ENCODING, StringValueCStr(encoding));
-    RB_GC_GUARD(encoding);
+  {
+    VALUE encoding = curb_easy_opt_string_sym(rbce, sym_encoding);
+    if (!NIL_P(encoding)) {
+      curb_check_header_line(encoding, "Accept-Encoding header");
+      curl_easy_setopt(curl, CURLOPT_ENCODING, StringValueCStr(encoding));
+      RB_GC_GUARD(encoding);
+    }
   }
 
   // progress and debug procs
-  if (!rb_easy_nil("progress_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_progress_proc))) {
 #ifdef HAVE_CURLOPT_XFERINFOFUNCTION
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &proc_xferinfo_handler);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, rbce);
@@ -4577,9 +4653,9 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     curl_easy_setopt(curl, CURLOPT_PROGRESSFUNCTION, (curl_progress_callback)&proc_progress_handler);
     curl_easy_setopt(curl, CURLOPT_PROGRESSDATA, rbce);
 #endif
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
   } else {
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
 #ifdef HAVE_CURLOPT_XFERINFOFUNCTION
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, rbce);
 #else
@@ -4587,15 +4663,15 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 #endif
   }
 
-  if (!rb_easy_nil("debug_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_debug_proc))) {
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, (curl_debug_callback)&proc_debug_handler);
     curl_easy_setopt(curl, CURLOPT_DEBUGDATA, rbce);
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, 1);
+    curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
   } else {
     // have to remove handler to re-enable standard verbosity
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, NULL);
     curl_easy_setopt(curl, CURLOPT_DEBUGDATA, rbce);
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, rbce->verbose);
+    curl_easy_setopt(curl, CURLOPT_VERBOSE, (long)rbce->verbose);
   }
 
   /* general opts */
@@ -4727,12 +4803,16 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   /* Set up HTTP cookie handling if necessary */
   /* Enable/attach cookie engine if requested, or implicitly via COOKIELIST usage */
   if (rbce->enable_cookies) {
-    if (!rb_easy_nil("cookiejar")) {
-      curl_easy_setopt(curl, CURLOPT_COOKIEJAR, rb_easy_get_str("cookiejar"));
+    const char *cjar = curb_opt_ptr(rbce, sym_cookiejar, &opt_val);
+    if (cjar) {
+      curl_easy_setopt(curl, CURLOPT_COOKIEJAR, cjar);
+      RB_GC_GUARD(opt_val);
     }
 
-    if (!rb_easy_nil("cookiefile")) {
-      curl_easy_setopt(curl, CURLOPT_COOKIEFILE, rb_easy_get_str("cookiefile"));
+    const char *cfile = curb_opt_ptr(rbce, sym_cookiefile, &opt_val);
+    if (cfile) {
+      curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cfile);
+      RB_GC_GUARD(opt_val);
     } else {
       curl_easy_setopt(curl, CURLOPT_COOKIEFILE, ""); /* "" = magic to just enable */
     }
@@ -4744,27 +4824,42 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   /* cookies= is applied after the HTTP headers below. */
 
   /* Set up HTTPS cert handling if necessary */
-  if (!rb_easy_nil("cert")) {
-    if (!rb_easy_nil("certtype")) {
-      curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, rb_easy_get_str("certtype"));
-    }
-    curl_easy_setopt(curl, CURLOPT_SSLCERT, rb_easy_get_str("cert"));
-    if (!rb_easy_nil("certpassword")) {
-      curl_easy_setopt(curl, CURLOPT_SSLCERTPASSWD, rb_easy_get_str("certpassword"));
-    }
-    if (!rb_easy_nil("cert_key")) {
-      curl_easy_setopt(curl, CURLOPT_SSLKEY, rb_easy_get_str("cert_key"));
+  {
+    const char *cert = curb_opt_ptr(rbce, sym_cert, &opt_val);
+    if (cert) {
+      VALUE tmp = Qnil;
+      const char *certtype = curb_opt_ptr(rbce, sym_certtype, &tmp);
+      if (certtype) {
+        curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, certtype);
+        RB_GC_GUARD(tmp);
+      }
+      curl_easy_setopt(curl, CURLOPT_SSLCERT, cert);
+      RB_GC_GUARD(opt_val);
+      const char *certpass = curb_opt_ptr(rbce, sym_certpassword, &tmp);
+      if (certpass) {
+        curl_easy_setopt(curl, CURLOPT_SSLCERTPASSWD, certpass);
+        RB_GC_GUARD(tmp);
+      }
+      const char *certkey = curb_opt_ptr(rbce, sym_cert_key, &tmp);
+      if (certkey) {
+        curl_easy_setopt(curl, CURLOPT_SSLKEY, certkey);
+        RB_GC_GUARD(tmp);
+      }
     }
   }
 
-  if (!rb_easy_nil("cacert")) {
-    curl_easy_setopt(curl, CURLOPT_CAINFO, rb_easy_get_str("cacert"));
-  }
+  {
+    const char *cacert = curb_opt_ptr(rbce, sym_cacert, &opt_val);
+    if (cacert) {
+      curl_easy_setopt(curl, CURLOPT_CAINFO, cacert);
+      RB_GC_GUARD(opt_val);
+    }
 #ifdef HAVE_CURL_CONFIG_CA
-  else {
-    curl_easy_setopt(curl, CURLOPT_CAINFO, CURL_CONFIG_CA);
-  }
+    else {
+      curl_easy_setopt(curl, CURLOPT_CAINFO, CURL_CONFIG_CA);
+    }
 #endif
+  }
 
 #ifdef CURL_VERSION_SSL
   if (rbce->ssl_version > 0) {
@@ -4785,10 +4880,13 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   }
 
   /* Set the user-agent string if specified */
-  if (!rb_easy_nil("useragent")) {
-    VALUE useragent = curb_easy_opt_string(rbce, "useragent");
-    curb_check_header_line(useragent, "useragent");
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, RSTRING_PTR(useragent));
+  {
+    VALUE useragent = curb_easy_opt_string_sym(rbce, sym_useragent);
+    if (!NIL_P(useragent)) {
+      curb_check_header_line(useragent, "useragent");
+      curl_easy_setopt(curl, CURLOPT_USERAGENT, RSTRING_PTR(useragent));
+      RB_GC_GUARD(useragent);
+    }
   }
 
   /* Setup can be rerun for safety-policy changes while a handle is attached.
@@ -4797,24 +4895,12 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   ruby_curl_easy_clear_setup_lists(rbce);
 
   /* Setup HTTP headers if necessary */
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);   // XXX: maybe we shouldn't be clearing this?
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
 
-  if (!rb_easy_nil("headers")) {
-    if (rb_easy_type_check("headers", T_ARRAY) || rb_easy_type_check("headers", T_HASH)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, hdrs);
-      rb_block_call(rb_easy_get("headers"), rb_intern("each"), 0, NULL, cb_each_http_header, wrap);
-    } else {
-      VALUE headers_str = rb_obj_as_string(rb_easy_get("headers"));
-      curb_check_header_line(headers_str, "HTTP header");
-      struct curl_slist *new_list = curl_slist_append(*hdrs, StringValuePtr(headers_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to headers list");
-      }
-      *hdrs = new_list;
-    }
-
-    if (*hdrs) {
-      curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *hdrs);
+  {
+    VALUE headers = rb_hash_aref(rbce->opts, sym_headers);
+    if (!NIL_P(headers)) {
+      curb_append_headers_collection(hdrs, headers, 1, "HTTP header", "Failed to append to header list");
     }
   }
 
@@ -4823,54 +4909,45 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
    * send it as a header, unless the cookie engine is on: libcurl would then
    * emit a second Cookie line, so CURLOPT_COOKIE is kept to merge them. */
   curl_easy_setopt(curl, CURLOPT_COOKIE, NULL);
-  if (!rb_easy_nil("cookies")) {
-    VALUE cookies = curb_easy_opt_string(rbce, "cookies");
-    curb_check_header_line(cookies, "cookies");
-    if (rbce->enable_cookies || rbce->cookielist_engine_enabled) {
-      curl_easy_setopt(curl, CURLOPT_COOKIE, RSTRING_PTR(cookies));
-    } else if (RSTRING_LEN(cookies) > 0 && !curb_slist_has_header(*hdrs, "Cookie")) {
-      /* An explicit Cookie header already wins over cookies=, as before. */
-      VALUE cookie_header = rb_str_plus(rb_str_new_cstr("Cookie: "), cookies);
-      struct curl_slist *new_list = curl_slist_append(*hdrs, StringValueCStr(cookie_header));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to headers list");
+  {
+    VALUE cookies = curb_easy_opt_string_sym(rbce, sym_cookies);
+    if (!NIL_P(cookies)) {
+      curb_check_header_line(cookies, "cookies");
+      if (rbce->enable_cookies || rbce->cookielist_engine_enabled) {
+        curl_easy_setopt(curl, CURLOPT_COOKIE, RSTRING_PTR(cookies));
+        RB_GC_GUARD(cookies);
+      } else if (RSTRING_LEN(cookies) > 0 && !curb_slist_has_header(*hdrs, "Cookie")) {
+        /* An explicit Cookie header already wins over cookies=, as before. */
+        curb_append_cookie_header(hdrs, cookies);
       }
-      *hdrs = new_list;
-      curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *hdrs);
     }
+  }
+
+  if (*hdrs) {
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *hdrs);
   }
 
 #ifdef HAVE_CURLOPT_PROXYHEADER
   /* Setup HTTP proxy headers if necessary */
-  curl_easy_setopt(curl, CURLOPT_PROXYHEADER, NULL);   // XXX: maybe we shouldn't be clearing this?
+  curl_easy_setopt(curl, CURLOPT_PROXYHEADER, NULL);
 
-  if (!rb_easy_nil("proxy_headers")) {
-    if (rb_easy_type_check("proxy_headers", T_ARRAY) || rb_easy_type_check("proxy_headers", T_HASH)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, phdrs);
-      rb_block_call(rb_easy_get("proxy_headers"), rb_intern("each"), 0, NULL, cb_each_http_proxy_header, wrap);
-    } else {
-      VALUE proxy_headers_str = rb_obj_as_string(rb_easy_get("proxy_headers"));
-      curb_check_header_line(proxy_headers_str, "HTTP proxy header");
-      struct curl_slist *new_list = curl_slist_append(*phdrs, StringValuePtr(proxy_headers_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to proxy headers list");
+  {
+    VALUE proxy_headers = rb_hash_aref(rbce->opts, sym_proxy_headers);
+    if (!NIL_P(proxy_headers)) {
+      curb_append_headers_collection(phdrs, proxy_headers, 0, "HTTP proxy header", "Failed to append to proxy header list");
+      if (*phdrs) {
+        curl_easy_setopt(curl, CURLOPT_PROXYHEADER, *phdrs);
       }
-      *phdrs = new_list;
-    }
-
-    if (*phdrs) {
-      curl_easy_setopt(curl, CURLOPT_PROXYHEADER, *phdrs);
     }
   }
 #endif
 
   /* Setup FTP commands if necessary */
-  if (!rb_easy_nil("ftp_commands")) {
-    if (rb_easy_type_check("ftp_commands", T_ARRAY)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, cmds);
-      rb_block_call(rb_easy_get("ftp_commands"), rb_intern("each"), 0, NULL, cb_each_ftp_command, wrap);
+  {
+    VALUE ftp_commands = rb_hash_aref(rbce->opts, sym_ftp_commands);
+    if (RB_TYPE_P(ftp_commands, T_ARRAY)) {
+      curb_append_string_slist_array(cmds, ftp_commands, 1, "FTP command", "Failed to append to FTP command list");
     }
-
     if (*cmds) {
       curl_easy_setopt(curl, CURLOPT_QUOTE, *cmds);
     }
@@ -4878,42 +4955,46 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 
 #ifdef HAVE_CURLOPT_RESOLVE
   /* Setup resolve list if necessary */
-  if (!rb_easy_nil("resolve")) {
-    if (rb_easy_type_check("resolve", T_ARRAY)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, rslv);
-      rb_block_call(rb_easy_get("resolve"), rb_intern("each"), 0, NULL, cb_each_resolve, wrap);
-    } else {
-      VALUE resolve_str = rb_obj_as_string(rb_easy_get("resolve"));
-      struct curl_slist *new_list = curl_slist_append(*rslv, StringValuePtr(resolve_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to resolve list");
+  {
+    VALUE resolve = rb_hash_aref(rbce->opts, sym_resolve);
+    if (!NIL_P(resolve)) {
+      if (RB_TYPE_P(resolve, T_ARRAY)) {
+        curb_append_string_slist_array(rslv, resolve, 0, "resolve", "Failed to append to resolve list");
+      } else {
+        VALUE resolve_str = RB_TYPE_P(resolve, T_STRING) ? resolve : rb_obj_as_string(resolve);
+        struct curl_slist *new_list = curl_slist_append(*rslv, StringValuePtr(resolve_str));
+        RB_GC_GUARD(resolve_str);
+        if (!new_list) {
+          rb_raise(rb_eNoMemError, "Failed to append to resolve list");
+        }
+        *rslv = new_list;
       }
-      *rslv = new_list;
-    }
-
-    if (*rslv) {
-      curl_easy_setopt(curl, CURLOPT_RESOLVE, *rslv);
+      if (*rslv) {
+        curl_easy_setopt(curl, CURLOPT_RESOLVE, *rslv);
+      }
     }
   }
 #endif
 
 #ifdef HAVE_CURLOPT_CONNECT_TO
   /* Setup connect-to list if necessary */
-  if (!rb_easy_nil("connect_to")) {
-    if (rb_easy_type_check("connect_to", T_ARRAY)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, cnto);
-      rb_block_call(rb_easy_get("connect_to"), rb_intern("each"), 0, NULL, cb_each_connect_to, wrap);
-    } else {
-      VALUE connect_to_str = rb_obj_as_string(rb_easy_get("connect_to"));
-      struct curl_slist *new_list = curl_slist_append(*cnto, StringValuePtr(connect_to_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to connect-to list");
+  {
+    VALUE connect_to = rb_hash_aref(rbce->opts, sym_connect_to);
+    if (!NIL_P(connect_to)) {
+      if (RB_TYPE_P(connect_to, T_ARRAY)) {
+        curb_append_string_slist_array(cnto, connect_to, 0, "connect_to", "Failed to append to connect-to list");
+      } else {
+        VALUE connect_to_str = RB_TYPE_P(connect_to, T_STRING) ? connect_to : rb_obj_as_string(connect_to);
+        struct curl_slist *new_list = curl_slist_append(*cnto, StringValuePtr(connect_to_str));
+        RB_GC_GUARD(connect_to_str);
+        if (!new_list) {
+          rb_raise(rb_eNoMemError, "Failed to append to connect-to list");
+        }
+        *cnto = new_list;
       }
-      *cnto = new_list;
-    }
-
-    if (*cnto) {
-      curl_easy_setopt(curl, CURLOPT_CONNECT_TO, *cnto);
+      if (*cnto) {
+        curl_easy_setopt(curl, CURLOPT_CONNECT_TO, *cnto);
+      }
     }
   }
 #endif
@@ -5012,7 +5093,7 @@ struct easy_perform_request_restore_args {
 
 static VALUE perform_with_request_restore_body(VALUE argp) {
   struct easy_perform_request_restore_args *args = (struct easy_perform_request_restore_args *)argp;
-  return rb_funcall(args->self, rb_intern("perform"), 0);
+  return rb_funcall(args->self, idPerform, 0);
 }
 
 static VALUE perform_with_request_restore_ensure(VALUE argp) {
@@ -5032,7 +5113,7 @@ static VALUE perform_with_request_restore_ensure(VALUE argp) {
       clear_postfields(rbce);
       curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
       if (!NIL_P(rbce->opts)) {
-        rb_hash_delete(rbce->opts, rb_easy_hkey("postdata_buffer"));
+        rb_hash_delete(rbce->opts, sym_postdata_buffer);
       }
     }
   }
@@ -5430,7 +5511,7 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
   rbce = ruby_curl_easy_get_handle(self);
 
   if (NIL_P(val)) {
-    rb_hash_delete(rbce->opts, rb_easy_hkey("max_body_bytes"));
+    rbce->max_body_bytes = 0;
     return Qnil;
   }
 
@@ -5439,14 +5520,8 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
     rb_raise(rb_eArgError, "max_body_bytes must be greater than or equal to zero");
   }
 
-  if (limit == 0) {
-    rb_hash_delete(rbce->opts, rb_easy_hkey("max_body_bytes"));
-  } else {
-    val = LL2NUM(limit);
-    rb_hash_aset(rbce->opts, rb_easy_hkey("max_body_bytes"), val);
-  }
-
-  return val;
+  rbce->max_body_bytes = (curl_off_t)limit;
+  return limit == 0 ? val : LL2NUM(limit);
 }
 
 /*
@@ -5454,7 +5529,10 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
  *   easy.max_body_bytes                                => bytes_or_nil
  */
 static VALUE ruby_curl_easy_max_body_bytes_get(VALUE self) {
-  CURB_OBJECT_HGETTER(ruby_curl_easy, max_body_bytes);
+  ruby_curl_easy *rbce;
+
+  rbce = ruby_curl_easy_get_handle(self);
+  return rbce->max_body_bytes > 0 ? LL2NUM(rbce->max_body_bytes) : Qnil;
 }
 
 /*
@@ -6239,8 +6317,11 @@ static long ruby_curl_easy_option_to_long(VALUE value) {
   if (value == Qfalse) {
     return 0L;
   }
+  if (FIXNUM_P(value)) {
+    return FIX2LONG(value);
+  }
 
-  return NUM2LONG(rb_funcall(value, rb_intern("to_i"), 0));
+  return NUM2LONG(rb_funcall(value, idToI, 0));
 }
 
 static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
@@ -6296,16 +6377,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
 #endif
   case CURLOPT_HTTPGET:
   case CURLOPT_NOBODY: {
-    int type = rb_type(val);
-    VALUE value;
-    if (type == T_TRUE) {
-      value = rb_int_new(1);
-    } else if (type == T_FALSE) {
-      value = rb_int_new(0);
-    } else {
-      value = rb_funcall(val, rb_intern("to_i"), 0);
-    }
-    curl_easy_setopt(rbce->curl, option, NUM2LONG(value));
+    curl_easy_setopt(rbce->curl, option, ruby_curl_easy_option_to_long(val));
     } break;
   case CURLOPT_POST: {
     curl_easy_setopt(rbce->curl, CURLOPT_POST, rb_type(val) == T_TRUE);
@@ -6530,7 +6602,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     ruby_curl_easy_close_stderr_file(rbce);
     rbce->stderr_file = stderr_file;
     /* Kept so completion can flush the caller's own buffered output. */
-    rb_easy_set("stderr_io", val);
+    rb_hash_aset(rbce->opts, sym_stderr_io, val);
     } break;
   case CURLOPT_PROTOCOLS:
   case CURLOPT_REDIR_PROTOCOLS: {
@@ -6848,11 +6920,66 @@ static VALUE ruby_curl_easy_error_message(VALUE klass, VALUE code) {
 void init_curb_easy() {
   idCall = rb_intern("call");
   idJoin = rb_intern("join");
+  idRead = rb_intern("read");
+  idSeek = rb_intern("seek");
+  idToS = rb_intern("to_s");
+  idToI = rb_intern("to_i");
+  idPerform = rb_intern("perform");
+  idDup = rb_intern("dup");
+  idStat = rb_intern("stat");
+  idSize = rb_intern("size");
   idNetworkPolicyNone = rb_intern("none");
   idNetworkPolicyPublic = rb_intern("public");
 
+  sym_url = ID2SYM(rb_intern("url"));
+  sym_doh_url = ID2SYM(rb_intern("doh_url"));
+  sym_dns_servers = ID2SYM(rb_intern("dns_servers"));
+  sym_allowed_hosts = ID2SYM(rb_intern("allowed_hosts"));
+  sym_allowed_cidrs = ID2SYM(rb_intern("allowed_cidrs"));
+  sym_interface_hm = ID2SYM(rb_intern("interface_hm"));
+  sym_username = ID2SYM(rb_intern("username"));
+  sym_password = ID2SYM(rb_intern("password"));
+  sym_userpwd = ID2SYM(rb_intern("userpwd"));
+  sym_proxy_url = ID2SYM(rb_intern("proxy_url"));
+  sym_proxypwd = ID2SYM(rb_intern("proxypwd"));
+  sym_noproxy = ID2SYM(rb_intern("noproxy"));
+  sym_body_proc = ID2SYM(rb_intern("body_proc"));
+  sym_body_data = ID2SYM(rb_intern("body_data"));
+  sym_header_proc = ID2SYM(rb_intern("header_proc"));
+  sym_header_data = ID2SYM(rb_intern("header_data"));
+  sym_encoding = ID2SYM(rb_intern("encoding"));
+  sym_progress_proc = ID2SYM(rb_intern("progress_proc"));
+  sym_debug_proc = ID2SYM(rb_intern("debug_proc"));
+  sym_upload = ID2SYM(rb_intern("upload"));
+  sym_cookiejar = ID2SYM(rb_intern("cookiejar"));
+  sym_cookiefile = ID2SYM(rb_intern("cookiefile"));
+  sym_cookies = ID2SYM(rb_intern("cookies"));
+  sym_cert = ID2SYM(rb_intern("cert"));
+  sym_certtype = ID2SYM(rb_intern("certtype"));
+  sym_certpassword = ID2SYM(rb_intern("certpassword"));
+  sym_cert_key = ID2SYM(rb_intern("cert_key"));
+  sym_cacert = ID2SYM(rb_intern("cacert"));
+  sym_useragent = ID2SYM(rb_intern("useragent"));
+  sym_headers = ID2SYM(rb_intern("headers"));
+  sym_proxy_headers = ID2SYM(rb_intern("proxy_headers"));
+  sym_ftp_commands = ID2SYM(rb_intern("ftp_commands"));
+  sym_resolve = ID2SYM(rb_intern("resolve"));
+  sym_connect_to = ID2SYM(rb_intern("connect_to"));
+  sym_postdata_buffer = ID2SYM(rb_intern("postdata_buffer"));
+  sym_stderr_io = ID2SYM(rb_intern("stderr_io"));
+
   rbstrAmp = rb_obj_freeze(rb_str_new2("&"));
   rb_global_variable(&rbstrAmp);
+  str_content_length = rb_obj_freeze(rb_str_new2("Content-Length"));
+  rb_global_variable(&str_content_length);
+  str_expect = rb_obj_freeze(rb_str_new2("Expect"));
+  rb_global_variable(&str_expect);
+  str_transfer_encoding = rb_obj_freeze(rb_str_new2("Transfer-Encoding"));
+  rb_global_variable(&str_transfer_encoding);
+  str_empty = rb_obj_freeze(rb_str_new2(""));
+  rb_global_variable(&str_empty);
+  str_chunked = rb_obj_freeze(rb_str_new2("chunked"));
+  rb_global_variable(&str_chunked);
 
   cCurlEasy = rb_define_class_under(mCurl, "Easy", rb_cObject);
 

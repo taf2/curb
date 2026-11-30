@@ -133,6 +133,7 @@ typedef struct {
   /* attachment_sequence of the multi at the time this easy was last added. */
   unsigned long multi_attachment_generation;
   curl_off_t downloaded_body_bytes;
+  curl_off_t max_body_bytes;
   size_t network_allowed_cidr_rule_count;
   size_t network_allowed_host_count;
   int last_result; /* last result code from multi loop */

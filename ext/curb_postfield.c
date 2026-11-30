@@ -9,7 +9,8 @@
 
 extern VALUE mCurl;
 
-static VALUE idCall;
+static ID idCall;
+static ID idToS;
 
 #ifdef RDOC_NEVER_DEFINED
   mCurl = rb_define_module("Curl");
@@ -427,27 +428,39 @@ static VALUE ruby_curl_postfield_content_proc_set(int argc, VALUE *argv, VALUE s
   CURB_HANDLER_PROC_SETTER(ruby_curl_postfield, content_proc);
 }
 
-struct postfield_encode_args {
-  CURL *curl;
-  VALUE name;
-  VALUE content;
-};
-
-static VALUE postfield_encode(VALUE arg) {
-  struct postfield_encode_args *args = (struct postfield_encode_args *)arg;
-  VALUE result = curb_escape_string(args->curl, args->name, eCurlErrInvalidPostField, "Failed to url-encode name");
-  VALUE content = curb_escape_string(args->curl, args->content, eCurlErrInvalidPostField, "Failed to url-encode content");
-  rb_str_cat(result, "=", 1);
-  return rb_str_concat(result, content);
+/* RFC 3986 unreserved characters (matching libcurl's curl_easy_escape):
+ * ALPHA / DIGIT / "-" / "." / "_" / "~" */
+static int postfield_is_unreserved(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ||
+         (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') ||
+         c == '-' || c == '.' || c == '_' || c == '~';
 }
 
-#ifdef HAVE_CURL_EASY_ESCAPE
-static VALUE postfield_encode_cleanup(VALUE arg) {
-  struct postfield_encode_args *args = (struct postfield_encode_args *)arg;
-  curl_easy_cleanup(args->curl);
-  return Qnil;
+static size_t postfield_escaped_length(const unsigned char *ptr, long len) {
+  size_t out = 0;
+  long i;
+  for (i = 0; i < len; i++) {
+    out += postfield_is_unreserved(ptr[i]) ? 1 : 3;
+  }
+  return out;
 }
-#endif
+
+static char *postfield_write_escaped(char *dst, const unsigned char *src, long len) {
+  static const char hex[] = "0123456789ABCDEF";
+  long i;
+  for (i = 0; i < len; i++) {
+    unsigned char c = src[i];
+    if (postfield_is_unreserved(c)) {
+      *dst++ = (char)c;
+    } else {
+      *dst++ = '%';
+      *dst++ = hex[c >> 4];
+      *dst++ = hex[c & 0x0F];
+    }
+  }
+  return dst;
+}
 
 /*
  * call-seq:
@@ -463,13 +476,17 @@ static VALUE postfield_encode_cleanup(VALUE arg) {
 static VALUE ruby_curl_postfield_to_str(VALUE self) {
   ruby_curl_postfield *rbcpf;
   VALUE name = Qnil;
+  VALUE name_utf8, content_utf8, result;
+  long name_len, content_len;
+  size_t escaped_name_len, escaped_content_len, total_len;
+  char *dst;
 
   TypedData_Get_Struct(self, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
 
   if (rbcpf->name != Qnil) {
     name = rbcpf->name;
     if (TYPE(name) != T_STRING) {
-      if (rb_respond_to(name, rb_intern("to_s")))
+      if (rb_respond_to(name, idToS))
         /* rb_obj_as_string always yields a String, even if #to_s misbehaves
          * and returns a non-String; a raw rb_funcall result could later be
          * handed to RSTRING_PTR/RSTRING_LEN and crash. */
@@ -484,11 +501,8 @@ static VALUE ruby_curl_postfield_to_str(VALUE self) {
              __FILE__, __LINE__);
   }
   /* Force field name to UTF-8 before escaping */
-  VALUE name_utf8 = rb_str_export_to_enc(name, rb_utf8_encoding());
+  name_utf8 = rb_str_export_to_enc(name, rb_utf8_encoding());
 
-  /* Resolve and coerce the content before creating the curl handle: the
-   * content proc, #to_s and the UTF-8 export can all raise, which would
-   * otherwise leak the handle. */
   VALUE tmpcontent = Qnil;
   if (rbcpf->content_proc != Qnil) {
     tmpcontent = rb_funcall(rbcpf->content_proc, idCall, 1, self);
@@ -499,30 +513,49 @@ static VALUE ruby_curl_postfield_to_str(VALUE self) {
   } else if (rbcpf->remote_file != Qnil) {
     tmpcontent = rbcpf->remote_file;
   } else {
-    tmpcontent = rb_str_new2("");
+    tmpcontent = Qnil;
   }
-  if (TYPE(tmpcontent) != T_STRING) {
-    if (rb_respond_to(tmpcontent, rb_intern("to_s")))
-      /* rb_obj_as_string always yields a String, even if #to_s misbehaves */
-      tmpcontent = rb_obj_as_string(tmpcontent);
-    else
-      rb_raise(rb_eRuntimeError,
-               "postfield(%"PRIsVALUE") is not a string and does not respond_to to_s",
-               name);
+  if (NIL_P(tmpcontent)) {
+    content_utf8 = Qnil;
+    content_len = 0;
+  } else {
+    if (TYPE(tmpcontent) != T_STRING) {
+      if (rb_respond_to(tmpcontent, idToS))
+        /* rb_obj_as_string always yields a String, even if #to_s misbehaves */
+        tmpcontent = rb_obj_as_string(tmpcontent);
+      else
+        rb_raise(rb_eRuntimeError,
+                 "postfield(%"PRIsVALUE") is not a string and does not respond_to to_s",
+                 name);
+    }
+    /* Force content to UTF-8 before escaping */
+    content_utf8 = rb_str_export_to_enc(tmpcontent, rb_utf8_encoding());
+    content_len = RSTRING_LEN(content_utf8);
   }
-  /* Force content to UTF-8 before escaping */
-  VALUE content_utf8 = rb_str_export_to_enc(tmpcontent, rb_utf8_encoding());
 
-  struct postfield_encode_args args = { NULL, name_utf8, content_utf8 };
-#ifdef HAVE_CURL_EASY_ESCAPE
-  args.curl = curl_easy_init();
-  if (!args.curl) {
-    rb_raise(eCurlErrInvalidPostField, "Failed to initialize curl handle for escaping");
+  name_len = RSTRING_LEN(name_utf8);
+  escaped_name_len = postfield_escaped_length((const unsigned char *)RSTRING_PTR(name_utf8), name_len);
+  escaped_content_len = content_len > 0
+    ? postfield_escaped_length((const unsigned char *)RSTRING_PTR(content_utf8), content_len)
+    : 0;
+
+  if (escaped_name_len > (size_t)LONG_MAX - 1 ||
+      escaped_content_len > (size_t)LONG_MAX - 1 - escaped_name_len) {
+    rb_raise(rb_eRangeError, "URL-encoded PostField is too large for a Ruby String");
   }
-  return rb_ensure(postfield_encode, (VALUE)&args, postfield_encode_cleanup, (VALUE)&args);
-#else
-  return postfield_encode((VALUE)&args);
-#endif
+  total_len = escaped_name_len + 1 + escaped_content_len;
+
+  result = rb_str_new(NULL, (long)total_len);
+  dst = RSTRING_PTR(result);
+  dst = postfield_write_escaped(dst, (const unsigned char *)RSTRING_PTR(name_utf8), name_len);
+  *dst++ = '=';
+  if (content_len > 0) {
+    postfield_write_escaped(dst, (const unsigned char *)RSTRING_PTR(content_utf8), content_len);
+  }
+
+  RB_GC_GUARD(name_utf8);
+  RB_GC_GUARD(content_utf8);
+  return result;
 }
 
 
@@ -531,6 +564,7 @@ void init_curb_postfield() {
   VALUE sc;
 
   idCall = rb_intern("call");
+  idToS = rb_intern("to_s");
   
   cCurlPostField = rb_define_class_under(mCurl, "PostField", rb_cObject);
 

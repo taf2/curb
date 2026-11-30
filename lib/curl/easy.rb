@@ -156,6 +156,35 @@ module Curl
       last_status&.strip
     end
 
+    SYMBOL_TO_CURLOPT = Curl.constants.each_with_object({}) do |const_name, map|
+      name = const_name.to_s
+      next unless name.start_with?('CURLOPT_')
+      map[name[8..-1].downcase.to_sym] = Curl.const_get(const_name)
+    end.freeze
+    private_constant :SYMBOL_TO_CURLOPT
+
+    VALID_PROTOCOL_NAMES = %w[
+      dict file ftp ftps gopher gophers http https imap imaps ldap ldaps
+      mqtt pop3 pop3s rtmp rtmpe rtmps rtmpt rtmpte rtmpts rtsp scp sftp
+      smb smbs smtp smtps telnet tftp ws wss
+    ].each_with_object({}) do |name, map|
+      frozen_name = name.freeze
+      map[frozen_name] = frozen_name
+      map[frozen_name.to_sym] = frozen_name
+    end.freeze
+    private_constant :VALID_PROTOCOL_NAMES
+
+    HTTP_HTTPS_PROTOCOLS_STR = "http,https".freeze
+    CURLOPT_PROTOCOLS_STR_OPT = Curl.const_defined?(:CURLOPT_PROTOCOLS_STR) ? Curl::CURLOPT_PROTOCOLS_STR : nil
+    CURLOPT_PROTOCOLS_OPT = Curl.const_defined?(:CURLOPT_PROTOCOLS) ? Curl::CURLOPT_PROTOCOLS : nil
+    CURLOPT_REDIR_PROTOCOLS_STR_OPT = Curl.const_defined?(:CURLOPT_REDIR_PROTOCOLS_STR) ? Curl::CURLOPT_REDIR_PROTOCOLS_STR : nil
+    CURLOPT_REDIR_PROTOCOLS_OPT = Curl.const_defined?(:CURLOPT_REDIR_PROTOCOLS) ? Curl::CURLOPT_REDIR_PROTOCOLS : nil
+    CURLOPT_REQUEST_TARGET_OPT = Curl.const_defined?(:CURLOPT_REQUEST_TARGET) ? Curl::CURLOPT_REQUEST_TARGET : nil
+    private_constant :HTTP_HTTPS_PROTOCOLS_STR,
+                     :CURLOPT_PROTOCOLS_STR_OPT, :CURLOPT_PROTOCOLS_OPT,
+                     :CURLOPT_REDIR_PROTOCOLS_STR_OPT, :CURLOPT_REDIR_PROTOCOLS_OPT,
+                     :CURLOPT_REQUEST_TARGET_OPT
+
     #
     # call-seq:
     #   easy.set :sym|Fixnum, value
@@ -164,7 +193,7 @@ module Curl
     #
     def set(opt,val)
       if opt.is_a?(Symbol)
-        option = sym2curl(opt)
+        option = SYMBOL_TO_CURLOPT[opt] || sym2curl(opt)
       else
         option = opt.to_i
       end
@@ -183,44 +212,54 @@ module Curl
     #  translates ruby symbols to libcurl options
     #
     def sym2curl(opt)
+      if opt.is_a?(Symbol)
+        cached = SYMBOL_TO_CURLOPT[opt]
+        return cached if cached
+      end
       Curl.const_get("CURLOPT_#{opt.to_s.upcase}")
     end
 
     def allowed_protocols=(protocols)
-      set_protocol_allowlist('CURLOPT_PROTOCOLS_STR', 'CURLOPT_PROTOCOLS', protocols)
+      set_protocol_allowlist(CURLOPT_PROTOCOLS_STR_OPT, CURLOPT_PROTOCOLS_OPT, protocols)
     end
 
     def allowed_redirect_protocols=(protocols)
-      set_protocol_allowlist('CURLOPT_REDIR_PROTOCOLS_STR', 'CURLOPT_REDIR_PROTOCOLS', protocols)
+      set_protocol_allowlist(CURLOPT_REDIR_PROTOCOLS_STR_OPT, CURLOPT_REDIR_PROTOCOLS_OPT, protocols)
     end
 
-    def safe_http!(options = {})
+    def safe_http!(options = nil)
       options = Curl.__send__(:safe_http_options, options)
-      config = Curl.__send__(:ractor_local_state)[:safety_config] || Curl::SafetyConfig.new
-      limit = Curl::SafetyConfig.new
-      limit.max_body_bytes = options.fetch(:max_body_bytes, config.max_body_bytes)
-      limit.timeout = options.fetch(:timeout, config.timeout)
-      limit.max_redirects = options.fetch(:max_redirects, config.max_redirects)
+      config = Curl.__send__(:ractor_local_state)[:safety_config] || Curl::SafetyConfig::DEFAULT_INSTANCE
+      max_body_bytes = options.key?(:max_body_bytes) ? Curl::SafetyConfig.normalize_max_body_bytes(options[:max_body_bytes]) : config.max_body_bytes
+      timeout = options.key?(:timeout) ? Curl::SafetyConfig.normalize_timeout(options[:timeout]) : config.timeout
+      max_redirects = options.key?(:max_redirects) ? Curl::SafetyConfig.normalize_max_redirects(options[:max_redirects]) : config.max_redirects
       __curb_set_safety_override!(
-        :protocols => [:http, :https],
-        :redirect_protocols => [:http, :https],
+        :protocols => Curl::SafetyConfig::DEFAULT_PROTOCOLS,
+        :redirect_protocols => Curl::SafetyConfig::DEFAULT_PROTOCOLS,
         :network_policy => :public,
-        :max_body_bytes => limit.max_body_bytes,
-        :timeout => limit.timeout,
-        :max_redirects => limit.max_redirects
+        :max_body_bytes => max_body_bytes,
+        :timeout => timeout,
+        :max_redirects => max_redirects
       )
     end
 
     private
 
     def __curb_set_safety_override!(options)
-      @__curb_safety_override = (defined?(@__curb_safety_override) && @__curb_safety_override) ? @__curb_safety_override.dup : {}
-      @__curb_safety_override[:protocols] = Array(options[:protocols]).map { |protocol| protocol.to_s.downcase.to_sym } if options.key?(:protocols)
-      @__curb_safety_override[:redirect_protocols] = Array(options[:redirect_protocols]).map { |protocol| protocol.to_s.downcase.to_sym } if options.key?(:redirect_protocols)
-      @__curb_safety_override[:max_body_bytes] = options[:max_body_bytes] if options.key?(:max_body_bytes)
-      @__curb_safety_override[:network_policy] = options[:network_policy] if options.key?(:network_policy)
-      @__curb_safety_override[:timeout] = options[:timeout] if options.key?(:timeout)
-      @__curb_safety_override[:max_redirects] = options[:max_redirects] if options.key?(:max_redirects)
+      override = (defined?(@__curb_safety_override) && @__curb_safety_override) ? @__curb_safety_override.dup : {}
+      if options.key?(:protocols)
+        p = options[:protocols]
+        override[:protocols] = p.equal?(Curl::SafetyConfig::DEFAULT_PROTOCOLS) ? p : Array(p).map { |protocol| protocol.to_s.downcase.to_sym }.freeze
+      end
+      if options.key?(:redirect_protocols)
+        rp = options[:redirect_protocols]
+        override[:redirect_protocols] = rp.equal?(Curl::SafetyConfig::DEFAULT_PROTOCOLS) ? rp : Array(rp).map { |protocol| protocol.to_s.downcase.to_sym }.freeze
+      end
+      override[:max_body_bytes] = options[:max_body_bytes] if options.key?(:max_body_bytes)
+      override[:network_policy] = options[:network_policy] if options.key?(:network_policy)
+      override[:timeout] = options[:timeout] if options.key?(:timeout)
+      override[:max_redirects] = options[:max_redirects] if options.key?(:max_redirects)
+      @__curb_safety_override = override
       @__curb_safety_override_generation = __curb_safety_override_generation + 1
       Curl.__send__(:apply_safety!, self) if Curl.respond_to?(:apply_safety!, true)
       self
@@ -243,31 +282,54 @@ module Curl
       defined?(@__curb_safety_override_generation) ? @__curb_safety_override_generation : 0
     end
 
-    def set_protocol_allowlist(string_option, bitmask_option, protocols)
-      protocol_names = Array(protocols).map { |protocol| protocol.to_s.downcase }
-      raise ArgumentError, "at least one protocol is required" if protocol_names.empty?
+    def set_protocol_allowlist(str_opt, bitmask_opt, protocols)
+      if str_opt
+        if protocols.is_a?(Array)
+          len = protocols.length
+          raise ArgumentError, "at least one protocol is required" if len == 0
 
-      valid_names = %w[
-        dict file ftp ftps gopher gophers http https imap imaps ldap ldaps
-        mqtt pop3 pop3s rtmp rtmpe rtmps rtmpt rtmpte rtmpts rtsp scp sftp
-        smb smbs smtp smtps telnet tftp ws wss
-      ]
+          if len == 2 &&
+             (protocols[0] == :http || protocols[0] == "http") &&
+             (protocols[1] == :https || protocols[1] == "https")
+            setopt(str_opt, HTTP_HTTPS_PROTOCOLS_STR)
+            return protocols
+          elsif len == 1
+            raw = protocols[0]
+            name = VALID_PROTOCOL_NAMES[raw] || VALID_PROTOCOL_NAMES[raw.to_s.downcase]
+            raise ArgumentError, "unsupported protocol: #{raw.to_s.downcase.inspect}" unless name
+            setopt(str_opt, name)
+            return protocols
+          end
 
-      if Curl.const_defined?(string_option)
-        protocol_names.each do |name|
-          raise ArgumentError, "unsupported protocol: #{name.inspect}" unless valid_names.include?(name)
+          list = protocols
+        else
+          list = Array(protocols)
+          raise ArgumentError, "at least one protocol is required" if list.empty?
         end
 
-        setopt(Curl.const_get(string_option), protocol_names.join(','))
-      elsif Curl.const_defined?(bitmask_option)
-        protocol_pairs = protocol_names.map do |name|
+        joined = +""
+        list.each_with_index do |protocol, idx|
+          name = VALID_PROTOCOL_NAMES[protocol] || VALID_PROTOCOL_NAMES[protocol.to_s.downcase]
+          raise ArgumentError, "unsupported protocol: #{protocol.to_s.downcase.inspect}" unless name
+          joined << "," if idx > 0
+          joined << name
+        end
+
+        setopt(str_opt, joined)
+      elsif bitmask_opt
+        list = protocols.is_a?(Array) ? protocols : Array(protocols)
+        raise ArgumentError, "at least one protocol is required" if list.empty?
+
+        mask = 0
+        list.each do |protocol|
+          name = VALID_PROTOCOL_NAMES[protocol] || protocol.to_s.downcase
           const_name = "CURLPROTO_#{name.upcase}"
           raise ArgumentError, "unsupported protocol: #{name.inspect}" unless Curl.const_defined?(const_name)
 
-          [name, Curl.const_get(const_name)]
+          mask |= Curl.const_get(const_name)
         end
 
-        setopt(Curl.const_get(bitmask_option), protocol_pairs.inject(0) { |mask, pair| mask | pair.last })
+        setopt(bitmask_opt, mask)
       else
         raise NotImplementedError, "protocol allowlists are not supported by this libcurl"
       end
@@ -357,7 +419,7 @@ module Curl
     # easy.nosignal = true
     #
     def nosignal=(onoff)
-      set :nosignal, !!onoff
+      setopt(Curl::CURLOPT_NOSIGNAL, !!onoff)
     end
 
     #
@@ -368,7 +430,7 @@ module Curl
     #   easy.perform
     #
     def delete=(onoff)
-      set :customrequest, onoff ? 'DELETE' : nil
+      setopt(Curl::CURLOPT_CUSTOMREQUEST, onoff ? 'DELETE' : nil)
       onoff
     end
     #
@@ -397,7 +459,7 @@ module Curl
     # the URL between calls to +perform+.
     #
     def url=(u)
-      set :url, u
+      setopt(Curl::CURLOPT_URL, u)
     end
 
     #
@@ -426,7 +488,7 @@ module Curl
     # proxy_url, including protocol prefix (http://) and embedded user + password.
     #
     def proxy_url=(url)
-      set :proxy, url
+      setopt(Curl::CURLOPT_PROXY, url)
     end
 
     #
@@ -438,8 +500,8 @@ module Curl
     # special targets like "*" (OPTIONS *). Requires libcurl with CURLOPT_REQUEST_TARGET support.
     #
     def request_target=(value)
-      if Curl.const_defined?(:CURLOPT_REQUEST_TARGET)
-        set :request_target, value
+      if CURLOPT_REQUEST_TARGET_OPT
+        setopt(CURLOPT_REQUEST_TARGET_OPT, value)
       else
         raise NotImplementedError, "CURLOPT_REQUEST_TARGET is not supported by this libcurl"
       end
@@ -581,7 +643,7 @@ module Curl
     #  easy.perform
     #
     def head=(onoff)
-      set :nobody, onoff
+      setopt(Curl::CURLOPT_NOBODY, onoff)
     end
 
     #
@@ -593,7 +655,7 @@ module Curl
     # specified by +max_redirects+.
     #
     def follow_location=(onoff)
-      set :followlocation, onoff
+      setopt(Curl::CURLOPT_FOLLOWLOCATION, onoff)
     end
 
     #
@@ -606,9 +668,9 @@ module Curl
     # Curl::Err) on error.
     #
     def http_head
-      set :nobody, true
+      setopt(Curl::CURLOPT_NOBODY, true)
       ret = self.perform
-      set :nobody, false
+      setopt(Curl::CURLOPT_NOBODY, false)
       ret
     end
 
@@ -621,7 +683,7 @@ module Curl
     # an exception (defined under Curl::Err) on error.
     #
     def http_get
-      set :httpget, true
+      setopt(Curl::CURLOPT_HTTPGET, true)
       http :GET
     end
     alias get http_get
