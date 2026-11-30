@@ -108,6 +108,7 @@ typedef struct {
   char allow_proxy;
   char allow_unix_socket;
   char forbid_reuse_set;
+  char setup_active;
   char network_allowed_hosts_set;
   char network_allowed_cidr_rules_set;
   unsigned int native_active;
@@ -120,6 +121,11 @@ typedef struct {
   struct curl_slist *curl_connect_to;
   curb_cidr_rule *network_allowed_cidr_rules;
   char **network_allowed_hosts;
+  /* C pointer to the ruby_curl_multi whose `attached` table currently holds
+   * this easy handle (NULL when not attached). Safe to inspect during GC dfree
+   * without dereferencing the Ruby VALUE `multi`. */
+  void *attached_multi;
+
   /* CURLOPT_STDERR target. curb owns this FILE* (on a duplicated descriptor)
    * so closing or collecting the caller's IO cannot free it under libcurl. */
   FILE *stderr_file;

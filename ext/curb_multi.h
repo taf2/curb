@@ -22,6 +22,8 @@ typedef struct {
   char allow_close_during_perform;
   CURLM *handle;
   struct st_table *attached;
+  struct st_table *socket_io_cache;
+  VALUE socket_poller_io;
   /* Bumped on every add and stamped onto the easy (multi_attachment_generation),
    * so "attached after point X" is a comparison instead of a table snapshot.
    * Monotonic for the object's lifetime; never reset. */

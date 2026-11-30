@@ -591,4 +591,179 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
       assert_not_equal Curl::CURLOPT_PASSWORD, Curl::CURLOPT_PROXYPASSWORD
     end
   end
+
+  # --- Batch 2: native GC, UAF, rb_protect, and reentrancy hardening -------
+
+  def test_non_standard_error_and_throw_in_body_callback_do_not_corrupt_multi
+    port, _log = scripted_server { |_| ok_response('hello world') }
+    custom_exception = Class.new(Exception)
+
+    multi = Curl::Multi.new
+    easy1 = Curl::Easy.new("http://127.0.0.1:#{port}/exc")
+    easy1.on_body { raise custom_exception, 'non-standard error' }
+    multi.add(easy1)
+
+    err = assert_raise(custom_exception) { multi.perform }
+    assert_equal 'non-standard error', err.message
+
+    # If longjmp unwound across libcurl, multi would be stuck with
+    # CURLM_RECURSIVE_API_CALL; verify multi still works cleanly.
+    easy2 = Curl::Easy.new("http://127.0.0.1:#{port}/after")
+    multi.add(easy2)
+    multi.perform
+    assert_equal 200, easy2.response_code
+    assert_equal 'hello world', easy2.body_str
+
+    # Non-local throw (with an enclosing catch) inside on_body must abort cleanly
+    # without longjmping across libcurl frames or crashing on T_IMEMO errinfo.
+    easy3 = Curl::Easy.new("http://127.0.0.1:#{port}/throw")
+    easy3.on_body { throw :escape_body }
+    multi.add(easy3)
+    caught = catch(:escape_body) do
+      assert_raise(Curl::Err::AbortedByCallbackError) { multi.perform }
+      :aborted_cleanly
+    end
+    assert_equal :aborted_cleanly, caught
+
+    easy4 = Curl::Easy.new("http://127.0.0.1:#{port}/after_throw")
+    multi.add(easy4)
+    multi.perform
+    assert_equal 200, easy4.response_code
+  ensure
+    multi.close if multi
+  end
+
+  def test_frozen_body_str_in_default_body_handler_is_protected
+    port, _log = scripted_server { |_| ok_response('payload') }
+    easy = Curl::Easy.new("http://127.0.0.1:#{port}/frozen")
+    easy.on_header do |hdr|
+      easy.body_str.freeze if easy.body_str
+      hdr.bytesize
+    end
+
+    assert_raise(FrozenError) { easy.perform }
+
+    # Handle must still be clean and reusable after the protected error.
+    easy.on_header
+    easy.perform
+    assert_equal 200, easy.response_code
+    assert_equal 'payload', easy.body_str
+  end
+
+  def test_throw_in_on_complete_propagates_cleanly_without_imemo_leak
+    port, _log = scripted_server { |_| ok_response('done') }
+    multi = Curl::Multi.new
+    easy = Curl::Easy.new("http://127.0.0.1:#{port}/complete")
+    easy.on_complete { throw :stop_multi, :stopped }
+    multi.add(easy)
+
+    result = catch(:stop_multi) do
+      multi.perform
+      :not_thrown
+    end
+
+    assert_equal :stopped, result
+    assert !multi.instance_variable_defined?(:@__curb_deferred_exception)
+  ensure
+    multi.close if multi
+  end
+
+  def test_clone_rebinds_slists_and_survives_closing_original
+    port, log = scripted_server { |_| ok_response('cloned-ok') }
+    original = Curl::Easy.new("http://127.0.0.1:#{port}/clone")
+    original.headers['X-Clone-Test'] = 'yes'
+    original.perform
+    assert_equal 200, original.response_code
+
+    cloned = original.clone
+    original.close
+    original = nil
+    GC.start
+
+    cloned.perform
+    assert_equal 200, cloned.response_code
+    assert_equal 'cloned-ok', cloned.body_str
+    entries = drain(log)
+    assert_equal 2, entries.length
+    assert_include entries.last.last, 'X-Clone-Test: yes'
+  ensure
+    cloned.close if cloned
+  end
+
+  def test_close_inside_overridden_perform_is_blocked_during_request_restore
+    easy = Curl::Easy.new('http://127.0.0.1:1/')
+    easy.define_singleton_method(:perform) do
+      close
+    end
+
+    err = assert_raise(RuntimeError) { easy.http('GET') }
+    assert_match(/active/i, err.message)
+  end
+
+  def test_reentrant_multi_set_in_callback_and_add_in_setup_are_blocked
+    port, _log = scripted_server { |_| ok_response('ok') }
+
+    multi = Curl::Multi.new
+    easy = Curl::Easy.new("http://127.0.0.1:#{port}/cb")
+    callback_err = nil
+    easy.on_body do |chunk|
+      begin
+        easy.__send__(:_curb_native_multi_set, nil)
+      rescue RuntimeError => e
+        callback_err = e
+      end
+      chunk.bytesize
+    end
+    multi.add(easy)
+    multi.perform
+    assert_kind_of RuntimeError, callback_err
+
+    # Re-entrant multi.add during ruby_curl_easy_setup (via header#to_s)
+    easy2 = Curl::Easy.new("http://127.0.0.1:#{port}/reenter")
+    reentrant_header = Object.new
+    reentrant_header.define_singleton_method(:to_s) do
+      multi.add(easy2)
+      'X-Reenter: 1'
+    end
+    easy2.headers = [reentrant_header]
+    assert_raise(RuntimeError) { multi.add(easy2) }
+  ensure
+    multi.close if multi
+  end
+
+  def test_multi_native_remove_ignores_unattached_easy_and_reinit_detaches_cleanly
+    port, _log = scripted_server { |_| ok_response('ok') }
+    multi1 = Curl::Multi.new
+    multi2 = Curl::Multi.new
+    easy1 = Curl::Easy.new("http://127.0.0.1:#{port}/1")
+    easy2 = Curl::Easy.new("http://127.0.0.1:#{port}/2")
+
+    multi1.add(easy1)
+    multi2.add(easy2)
+    multi1.__send__(:_remove, easy2)
+
+    assert_equal multi2, easy2.multi
+    assert_equal 1, multi1.requests.size
+
+    # Re-initializing multi1 must detach easy1 cleanly without leaking or crashing.
+    multi1.__send__(:initialize)
+    assert_nil easy1.multi
+    multi2.perform
+    assert_equal 200, easy2.response_code
+  ensure
+    multi1.close if multi1
+    multi2.close if multi2
+  end
+
+  def test_failed_http_patch_does_not_leak_customrequest_method
+    easy = Curl::Easy.new(TestServlet.url)
+    bad_arg = Object.new
+    bad_arg.define_singleton_method(:to_s) { raise 'boom' }
+
+    assert_raise(RuntimeError) { easy.http_patch(bad_arg) }
+
+    easy.perform
+    assert_equal 200, easy.response_code
+    assert_match(/\AGET\b/, easy.body_str)
+  end
 end
