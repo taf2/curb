@@ -486,10 +486,21 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
   # --- put_data= type safety and chunked IO handling -----------------------
 
   def test_put_data_rejects_non_hash_headers_without_crashing
+    require 'stringio'
     easy = Curl::Easy.new('http://127.0.0.1:1/')
     easy.headers = 123
 
     assert_raise(RuntimeError) { easy.put_data = 'payload' }
+
+    str_easy = Curl::Easy.new('http://127.0.0.1:1/')
+    str_easy.put_data = 'payload'
+    assert_equal '', str_easy.headers['Expect']
+    assert_false str_easy.headers['Expect'].frozen?
+
+    io_easy = Curl::Easy.new('http://127.0.0.1:1/')
+    io_easy.put_data = StringIO.new('payload')
+    assert_equal 'chunked', io_easy.headers['Transfer-Encoding']
+    assert_false io_easy.headers['Transfer-Encoding'].frozen?
   end
 
   def test_put_data_with_preset_transfer_encoding_sends_full_body
@@ -571,6 +582,8 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     assert_raise(ArgumentError) do
       Curl::Multi.http([{ :url => "http://127.0.0.1:#{port}/" }], { :max_connects => -1 })
     end
+
+    assert_equal true, Curl::Multi.http([])
   end
 
   def test_multi_http_keeps_learned_cookies_with_the_originating_request
@@ -614,23 +627,37 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
 
   # --- download unknown options must not silently drop :download_dir -------
 
-  def test_download_rejects_unknown_option_keys_instead_of_dropping_download_dir
+  def test_download_honors_download_dir_with_unknown_option_keys_and_supports_strict
     port, _log = scripted_server { |_| ok_response('data') }
     url = "http://127.0.0.1:#{port}/target.txt"
 
     Dir.mktmpdir('curb-dl-cwd-') do |cwd|
       Dir.mktmpdir('curb-dl-safe-') do |safe_dir|
         Dir.chdir(cwd) do
-          assert_raise(ArgumentError) do
-            Curl::Multi.download([url], {}, {}, { :download_dir => safe_dir, :unknown_opt => true })
-          end
+          # Default lax mode ignores unknown keys while still honoring :download_dir.
+          Curl::Multi.download([url], {}, {}, { :download_dir => safe_dir, :unknown_opt => true })
           assert_empty Dir.children(cwd), 'must not silently fall back to writing in CWD'
+          assert_equal 'data', File.read(File.join(safe_dir, 'target.txt'))
+
+          File.unlink(File.join(safe_dir, 'target.txt'))
+
+          Curl::Easy.download(url, { :download_dir => safe_dir, :unknown_opt => true })
+          assert_empty Dir.children(cwd), 'must not treat options hash as a filename'
+          assert_equal 'data', File.read(File.join(safe_dir, 'target.txt'))
+
+          File.unlink(File.join(safe_dir, 'target.txt'))
+
+          # Opt-in strict mode rejects unknown option keys.
+          assert_raise(ArgumentError) do
+            Curl::Multi.download([url], {}, {}, { :download_dir => safe_dir, :unknown_opt => true, :strict => true })
+          end
+          assert_empty Dir.children(cwd)
           assert_empty Dir.children(safe_dir)
 
           assert_raise(ArgumentError) do
-            Curl::Easy.download(url, { :download_dir => safe_dir, :unknown_opt => true })
+            Curl::Easy.download(url, { :download_dir => safe_dir, :unknown_opt => true, :strict => true })
           end
-          assert_empty Dir.children(cwd), 'must not treat options hash as a filename'
+          assert_empty Dir.children(cwd)
           assert_empty Dir.children(safe_dir)
         end
       end

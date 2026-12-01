@@ -5,7 +5,7 @@ require 'tempfile'
 
 module Curl
   class DownloadTargetExistsError < Errno::EEXIST; end
-  DOWNLOAD_OPTION_KEYS = [:download_dir, :overwrite].freeze
+  DOWNLOAD_OPTION_KEYS = [:download_dir, :overwrite, :strict].freeze
 
   class << self
     def download_options_hash?(value)
@@ -25,10 +25,12 @@ module Curl
     def parse_download_options(options)
       raise ArgumentError, "download options must be a Hash" unless options.is_a?(Hash)
 
-      options = options.dup
-      download_dir = options.delete(:download_dir)
-      overwrite = options.key?(:overwrite) ? !!options.delete(:overwrite) : false
-      raise ArgumentError, "unsupported download option(s): #{options.keys.join(', ')}" unless options.empty?
+      download_dir = options[:download_dir]
+      overwrite = !!options[:overwrite]
+      if options[:strict]
+        unknown = options.keys - DOWNLOAD_OPTION_KEYS
+        raise ArgumentError, "unsupported download option(s): #{unknown.join(', ')}" unless unknown.empty?
+      end
 
       [download_dir, overwrite]
     end

@@ -183,7 +183,7 @@ module Curl
         begin
           fill_slots.call
           if queue.empty?
-            m.perform unless m.idle?
+            m.idle? ? true : m.perform
           else
             until queue.empty? && m.idle?
               if queue.empty?

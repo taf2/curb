@@ -848,22 +848,24 @@ module Curl
   def self.urlalize(url, params=nil)
     uri = URI(url)
     # early return if we didn't specify any extra params
-    return uri.to_s if params.nil? || params.empty?
+    return uri.to_s if !params || params.empty?
 
     params_query = URI.encode_www_form(params)
+    return uri.to_s if params_query.empty?
+
     existing = uri.query
     uri.query = (existing && !existing.empty?) ? "#{existing}&#{params_query}" : params_query
     uri.to_s
   end
 
   def self.postalize(params=nil)
-    return "" if params.nil? || (params.is_a?(Hash) && params.empty?)
+    return +"" if params.nil? || (params.is_a?(Hash) && params.empty?)
 
     params.respond_to?(:map) ? URI.encode_www_form(params) : (params.respond_to?(:to_s) ? params.to_s : params)
   end
 
   def self.safe_http_options(options)
-    return EMPTY_HASH if options.nil? || (options.is_a?(Hash) && options.empty?)
+    return EMPTY_HASH if !options || (options.is_a?(Hash) && options.empty?)
     raise ArgumentError, "safe HTTP options must be a Hash" unless options.is_a?(Hash)
 
     unsupported = nil

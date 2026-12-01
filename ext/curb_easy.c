@@ -89,12 +89,10 @@ static VALUE sym_connect_to;
 static VALUE sym_postdata_buffer;
 static VALUE sym_stderr_io;
 
-/* Frozen strings reused in put_data= */
+/* Frozen header name keys reused in put_data= */
 static VALUE str_content_length;
 static VALUE str_expect;
 static VALUE str_transfer_encoding;
-static VALUE str_empty;
-static VALUE str_chunked;
 
 #ifdef RDOC_NEVER_DEFINED
   mCurl = rb_define_module("Curl");
@@ -1633,7 +1631,11 @@ static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
     ruby_curl_multi *rbcm = (ruby_curl_multi *)rbce->attached_multi;
     rbce->attached_multi = NULL;
     rbce->multi = Qnil;
-    rb_curl_multi_detach_easy(rbcm, rbce);
+    if (rb_curl_multi_detach_easy(rbcm, rbce) != CURLM_OK) {
+      /* rbce is about to be freed unconditionally; never leave a dangling entry
+       * in rbcm->attached even if curl_multi_remove_handle returned an error. */
+      rb_curl_multi_forget_easy(rbcm, rbce);
+    }
   } else {
     rbce->multi = Qnil;
   }
@@ -2702,13 +2704,13 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
     if (!NIL_P(stat) && stat != Qfalse && NIL_P(content_length)) {
       VALUE size;
       if (rb_hash_aref(headers, str_expect) == Qnil) {
-        rb_hash_aset(headers, str_expect, str_empty);
+        rb_hash_aset(headers, str_expect, rb_str_new("", 0));
       }
       size = rb_funcall(stat, idSize, 0);
       infile_size = size;
     }
     else if (NIL_P(content_length) && rb_hash_aref(headers, str_transfer_encoding) == Qnil) {
-      rb_hash_aset(headers, str_transfer_encoding, str_chunked);
+      rb_hash_aset(headers, str_transfer_encoding, rb_str_new("chunked", 7));
     }
     else if (RTEST(content_length)) {
       VALUE size = rb_funcall(content_length, idToI, 0);
@@ -2718,7 +2720,7 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
   else if (!NIL_P(data) && rb_respond_to(data, idToS)) {
     infile_size = LONG2NUM(RSTRING_LEN(upload_stream));
     if( rb_hash_aref(headers, str_expect) == Qnil ) {
-      rb_hash_aset(headers, str_expect, str_empty);
+      rb_hash_aset(headers, str_expect, rb_str_new("", 0));
     }
   }
   else if (NIL_P(data)) {
@@ -4328,9 +4330,7 @@ static void curb_append_header_pair(struct curl_slist **list,
                                     const char *oom_msg) {
   VALUE name = RB_TYPE_P(name_obj, T_STRING) ? name_obj : rb_obj_as_string(name_obj);
   VALUE value = RB_TYPE_P(value_obj, T_STRING) ? value_obj : rb_obj_as_string(value_obj);
-  const char *nptr = RSTRING_PTR(name);
   long nlen = RSTRING_LEN(name);
-  const char *vptr = RSTRING_PTR(value);
   long vlen = RSTRING_LEN(value);
   int empty_removal = allow_empty_removal && vlen == 0;
   size_t sep_len = empty_removal ? 1 : 2;
@@ -4339,18 +4339,23 @@ static void curb_append_header_pair(struct curl_slist **list,
   char *buf = stack_buf;
   struct curl_slist *new_list;
 
-  curb_check_header_line_len(nptr, nlen, what);
-  curb_check_header_line_len(vptr, vlen, what);
+  curb_check_header_line_len(RSTRING_PTR(name), nlen, what);
+  curb_check_header_line_len(RSTRING_PTR(value), vlen, what);
 
+  if ((size_t)nlen > SIZE_MAX - sep_len - 1 ||
+      (size_t)vlen > SIZE_MAX - (size_t)nlen - sep_len - 1) {
+    rb_raise(rb_eNoMemError, "%s", oom_msg);
+  }
   needed = (size_t)nlen + sep_len + (size_t)vlen + 1;
   if (needed > sizeof(stack_buf)) {
     buf = ALLOC_N(char, needed);
   }
-  memcpy(buf, nptr, (size_t)nlen);
+  /* Fetch RSTRING_PTR after ALLOC_N in case allocation triggered GC/compaction. */
+  memcpy(buf, RSTRING_PTR(name), (size_t)nlen);
   buf[nlen] = ':';
   if (!empty_removal) {
     buf[nlen + 1] = ' ';
-    memcpy(buf + nlen + 2, vptr, (size_t)vlen);
+    memcpy(buf + nlen + 2, RSTRING_PTR(value), (size_t)vlen);
   }
   buf[needed - 1] = '\0';
 
@@ -4420,18 +4425,22 @@ static void curb_append_headers_collection(struct curl_slist **list,
 }
 
 static void curb_append_cookie_header(struct curl_slist **list, VALUE cookies) {
-  const char *cptr = RSTRING_PTR(cookies);
   long clen = RSTRING_LEN(cookies);
-  size_t needed = 8 + (size_t)clen + 1; /* "Cookie: " + cookies + '\0' */
+  size_t needed;
   char stack_buf[512];
   char *buf = stack_buf;
   struct curl_slist *new_list;
 
+  if ((size_t)clen > SIZE_MAX - 9) {
+    rb_raise(rb_eNoMemError, "Failed to append to headers list");
+  }
+  needed = 8 + (size_t)clen + 1; /* "Cookie: " + cookies + '\0' */
   if (needed > sizeof(stack_buf)) {
     buf = ALLOC_N(char, needed);
   }
   memcpy(buf, "Cookie: ", 8);
-  memcpy(buf + 8, cptr, (size_t)clen);
+  /* Fetch RSTRING_PTR after ALLOC_N in case allocation triggered GC/compaction. */
+  memcpy(buf + 8, RSTRING_PTR(cookies), (size_t)clen);
   buf[8 + clen] = '\0';
 
   new_list = curl_slist_append(*list, buf);
@@ -4724,7 +4733,23 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   {
     CURLcode verify_host_rc = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, rbce->ssl_verify_host ? 2L : 0L);
     if (verify_host_rc != CURLE_OK) {
-      raise_curl_easy_error_exception(verify_host_rc);
+      int has_ssl = 1;
+#ifdef HAVE_CURL_VERSION_SSL
+      curl_version_info_data *vinfo = curl_version_info(CURLVERSION_NOW);
+      has_ssl = vinfo && (vinfo->features & CURL_VERSION_SSL);
+#endif
+      if (has_ssl || (verify_host_rc !=
+#if LIBCURL_VERSION_NUM >= 0x071505
+                      CURLE_UNKNOWN_OPTION
+#else
+                      CURLE_UNKNOWN_TELNET_OPTION
+#endif
+#ifdef HAVE_CURLE_NOT_BUILT_IN
+                      && verify_host_rc != CURLE_NOT_BUILT_IN
+#endif
+          )) {
+        raise_curl_easy_error_exception(verify_host_rc);
+      }
     }
   }
 
@@ -7000,10 +7025,6 @@ void init_curb_easy() {
   rb_global_variable(&str_expect);
   str_transfer_encoding = rb_obj_freeze(rb_str_new2("Transfer-Encoding"));
   rb_global_variable(&str_transfer_encoding);
-  str_empty = rb_obj_freeze(rb_str_new2(""));
-  rb_global_variable(&str_empty);
-  str_chunked = rb_obj_freeze(rb_str_new2("chunked"));
-  rb_global_variable(&str_chunked);
 
   cCurlEasy = rb_define_class_under(mCurl, "Easy", rb_cObject);
 

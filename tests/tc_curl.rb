@@ -70,6 +70,21 @@ class TestCurl < Test::Unit::TestCase
     assert_equal(url_empty_params, Curl.urlalize(url_empty_params))
   end
 
+  def test_urlalize_with_empty_encoded_params_and_false
+    assert_equal('http://localhost/test?a=1', Curl.urlalize('http://localhost/test?a=1', { :b => [] }))
+    assert_equal('http://localhost/test', Curl.urlalize('http://localhost/test', { :b => [] }))
+    assert_equal('http://localhost/test', Curl.urlalize('http://localhost/test', false))
+  end
+
+  def test_postalize_empty_returns_mutable_string
+    [Curl.postalize, Curl.postalize({}), Curl.postalize(nil)].each do |body|
+      assert_equal('', body)
+      assert_false(body.frozen?, 'Curl.postalize should return a mutable string')
+      body << 'a=1'
+      assert_equal('a=1', body)
+    end
+  end
+
   include TestServerMethods
 
   def setup

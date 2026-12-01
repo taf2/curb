@@ -1934,15 +1934,22 @@ static int build_io_select_arrays_i(st_data_t key, st_data_t val, st_data_t argp
 }
 
 #ifdef HAVE_RB_IO_DESCRIPTOR
-static void merge_ready_io_array(VALUE ary, int flag, st_table *sock_map, struct ready_fd *fds, int capacity, int *count) {
+static VALUE multi_socket_io_descriptor_protected(VALUE io) {
+  return INT2NUM(rb_io_descriptor(io));
+}
+
+static int merge_ready_io_array(VALUE ary, int flag, st_table *sock_map, struct ready_fd *fds, int capacity, int *count) {
   long i, len;
-  if (!RB_TYPE_P(ary, T_ARRAY)) return;
+  if (!RB_TYPE_P(ary, T_ARRAY)) return 0;
   len = RARRAY_LEN(ary);
   for (i = 0; i < len; i++) {
     VALUE io = rb_ary_entry(ary, i);
-    int fd, j;
+    VALUE fd_val;
+    int fd, j, state = 0;
     if (!RB_TYPE_P(io, T_FILE)) continue;
-    fd = rb_io_descriptor(io);
+    fd_val = rb_protect(multi_socket_io_descriptor_protected, io, &state);
+    if (state != 0) return state;
+    fd = NUM2INT(fd_val);
     if (fd < 0 || !st_lookup(sock_map, (st_data_t)fd, NULL)) continue;
     for (j = 0; j < *count; j++) {
       if (fds[j].fd == fd) {
@@ -1956,6 +1963,7 @@ static void merge_ready_io_array(VALUE ary, int flag, st_table *sock_map, struct
       (*count)++;
     }
   }
+  return 0;
 }
 #else
 struct collect_io_select_ready_args {
@@ -2102,9 +2110,17 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
 	                int i;
 #ifdef HAVE_RB_IO_DESCRIPTOR
 	                if (ctx->sock_map) {
-	                  merge_ready_io_array(ready_readables, CURL_CSELECT_IN, ctx->sock_map, ready_fds, ready_cap, &ready_count);
-	                  merge_ready_io_array(ready_writables, CURL_CSELECT_OUT, ctx->sock_map, ready_fds, ready_cap, &ready_count);
-	                  merge_ready_io_array(ready_exceptables, CURL_CSELECT_ERR, ctx->sock_map, ready_fds, ready_cap, &ready_count);
+	                  int merge_state = merge_ready_io_array(ready_readables, CURL_CSELECT_IN, ctx->sock_map, ready_fds, ready_cap, &ready_count);
+	                  if (merge_state == 0) {
+	                    merge_state = merge_ready_io_array(ready_writables, CURL_CSELECT_OUT, ctx->sock_map, ready_fds, ready_cap, &ready_count);
+	                  }
+	                  if (merge_state == 0) {
+	                    merge_state = merge_ready_io_array(ready_exceptables, CURL_CSELECT_ERR, ctx->sock_map, ready_fds, ready_cap, &ready_count);
+	                  }
+	                  if (merge_state != 0) {
+	                    xfree(ready_fds);
+	                    rb_jump_tag(merge_state);
+	                  }
 	                }
 #else
 	                struct collect_io_select_ready_args d;
