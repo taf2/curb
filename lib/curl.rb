@@ -388,7 +388,7 @@ module Curl
     reject_doh_override!(easy) unless config.allow_doh
     reject_dns_servers_override!(easy)
     allowed_proxy_hosts = config.__curb_allowed_proxy_hosts
-    allow_proxy = config.allow_proxies || !allowed_proxy_hosts.nil?
+    allow_proxy = config.allow_proxies || (!allowed_proxy_hosts.nil? && !allowed_proxy_hosts.empty?)
     easy.__send__(:__curb_allow_proxy=, allow_proxy) if easy.respond_to?(:__curb_allow_proxy=, true)
     easy.__send__(:__curb_allow_unix_socket=, config.allow_unix_socket) if easy.respond_to?(:__curb_allow_unix_socket=, true)
     reject_unix_socket_override!(easy) unless config.allow_unix_socket

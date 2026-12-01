@@ -981,4 +981,36 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     cloned.close if cloned
     upload_easy.close if upload_easy
   end
+
+  def test_empty_allowed_proxy_hosts_keeps_native_proxy_disabled
+    omit('CURLOPT_OPENSOCKETFUNCTION not supported by this libcurl') unless Curl.const_defined?(:CURLOPT_OPENSOCKETFUNCTION)
+
+    Curl.safe! do |config|
+      config.network_policy = :public
+      config.allowed_proxy_hosts = []
+    end
+
+    easy = Curl::Easy.new('http://1.1.1.1/')
+    allow_proxy_value = :unset
+    easy.define_singleton_method(:__curb_allow_proxy=) do |val|
+      allow_proxy_value = val
+      super(val)
+    end
+    easy.proxy_tunnel = true
+
+    Curl.__send__(:apply_safety!, easy)
+    assert_equal false, allow_proxy_value
+    assert_equal '', easy.proxy_url
+    assert_equal false, easy.proxy_tunnel?
+
+    easy_with_proxy = Curl::Easy.new('http://1.1.1.1/')
+    easy_with_proxy.proxy_url = 'http://proxy.example:3128'
+    assert_raise(Curl::Err::UnsafeDestinationError) do
+      Curl.__send__(:apply_safety!, easy_with_proxy)
+    end
+  ensure
+    Curl.__send__(:clear_safe!)
+    easy.close if easy
+    easy_with_proxy.close if easy_with_proxy
+  end
 end
