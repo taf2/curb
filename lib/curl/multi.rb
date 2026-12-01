@@ -111,25 +111,21 @@ module Curl
         end
         opts[:max_connects] = max_connects
 
-        free_handles = [] # keep a list of free easy handles
+        free_slots = max_connects
 
         # configure the multi handle
         opts.each { |k,v| m.public_send("#{k}=", v) }
 
-        add_free_handle = proc do|conf, easy|
+        add_request = proc do |conf|
           c       = conf.dup # avoid being destructive to input
           url     = c.delete(:url)
           method  = c.delete(:method)
           headers = c.delete(:headers)
           internal_info = c.delete(:__curb_internal_info)
 
-          if easy.nil?
-            easy = Curl::Easy.new
-          else
-            easy.reset
-          end
-
-          easy.url = url
+          # curl_easy_reset preserves cookies. Each queued request needs its
+          # own easy handle, while the multi still owns the connection pool.
+          easy = Curl::Easy.new(url)
 
           # assign callbacks
           EASY_CALLBACKS.each do |cb|
@@ -163,7 +159,7 @@ module Curl
           c.each { |k,v| easy.public_send("#{k}=",v) }
 
           easy.on_complete {|curl|
-            free_handles << curl
+            free_slots += 1
             if blk
               if internal_info
                 blk.call(curl,curl.response_code,method,internal_info)
@@ -175,22 +171,17 @@ module Curl
           m.add(easy)
         end
 
-        max_connects.times do
-          conf = queue.pop
-          add_free_handle.call(conf, nil) if conf
-          break if queue.empty?
-        end
-
-        consume_free_handles = proc do
-          # as we idle consume free handles
-          while !queue.empty? && !free_handles.empty?
-            easy = free_handles.pop
+        fill_slots = proc do
+          while free_slots > 0 && !queue.empty?
             conf = queue.pop
-            add_free_handle.call(conf, easy) if conf
+            next unless conf
+            free_slots -= 1
+            add_request.call(conf)
           end
         end
 
         begin
+          fill_slots.call
           if queue.empty?
             m.perform unless m.idle?
           else
@@ -198,13 +189,10 @@ module Curl
               if queue.empty?
                 m.perform
               else
-                m.perform do
-                  consume_free_handles.call
-                end
+                m.perform(&fill_slots)
               end
-              consume_free_handles.call
+              fill_slots.call
             end
-            free_handles = nil
           end
         ensure
           m.close
@@ -233,7 +221,7 @@ module Curl
         seen_download_paths = {}
         download_infos = []
 
-        if download_paths.is_a?(Hash) && (download_paths.empty? || !download_paths.keys.all? { |k| k.is_a?(Integer) })
+        if download_paths.is_a?(Hash) && !download_paths.keys.all? { |k| k.is_a?(Integer) }
           raise ArgumentError, "download options specified twice" unless download_options.nil? || download_options.empty?
 
           download_options = download_paths

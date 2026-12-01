@@ -117,17 +117,10 @@ class TestGcCompact < Test::Unit::TestCase
     expected_body = holder[:easy].body_str
     refute_empty expected_body
 
-    ruby_version = RUBY_VERSION.split('.').first(2).map(&:to_i)
-    heap_expansion = if (ruby_version <=> [3, 2]) >= 0
-                       { expand_heap: true }
-                     else
-                       { double_heap: true }
-                     end
-
     3.times do
       # Relocate every movable object, then recycle freed slots with other
       # T_DATA instances so a stale back-reference cannot fail soft.
-      GC.verify_compaction_references(toward: :empty, **heap_expansion)
+      CurbTestGC.verify_compaction_references
       churn = Array.new(50_000) { Curl::Upload.new }
 
       completed = nil

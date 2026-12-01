@@ -167,6 +167,40 @@ class TestCurbCurlMultiSocketPoller < Test::Unit::TestCase
     end
   end
 
+  def test_gc_compaction_while_scheduler_waits_on_wrapped_io
+    omit('GC.verify_compaction_references unavailable') unless GC.respond_to?(:verify_compaction_references)
+    scheduler = RecordingScheduler.new
+    wrapper_properties = nil
+    scheduler.define_singleton_method(:io_wait) do |io, events, timeout|
+      unless wrapper_properties
+        CurbTestGC.verify_compaction_references
+        wrapper_properties = [io.stat.socket?, io.autoclose?]
+      end
+      super(io, events, timeout)
+    end
+
+    easy = Curl::Easy.new(@server.url('/hang'))
+    multi = Curl::Multi.new
+    multi.add(easy)
+    compacted_between_waits = false
+    with_scheduler(scheduler) do
+      multi.perform do
+        if wrapper_properties && !compacted_between_waits
+          # The scheduler has returned, so its argument no longer pins the IO.
+          CurbTestGC.verify_compaction_references
+          compacted_between_waits = true
+          @server.release_hung(1)
+        end
+      end
+    end
+    # The poller wraps its event descriptor. The fallback caches a socket IO.
+    assert_equal [poller.nil?, false], wrapper_properties
+    assert compacted_between_waits
+    assert_equal 'released', easy.body_str
+  ensure
+    multi.close if multi
+  end
+
   # With several sockets in flight, every wait goes through io_wait on one
   # descriptor (the poller), and the io_select hook is never used.
   def test_concurrent_streams_wait_on_single_poller_descriptor
@@ -334,17 +368,18 @@ class TestCurbCurlMultiSocketPoller < Test::Unit::TestCase
     assert_equal before, eventpoll_fd_count
   end
 
-  # If wrapping the poller descriptor in an IO fails, the error propagates and
-  # the descriptor is still closed.
-  def test_poller_descriptor_closed_when_io_wrapper_fails
-    omit('eventpoll descriptors are only visible on Linux') unless poller == 'epoll' && File.directory?('/proc/self/fd')
-    wrapper_error = Class.new(StandardError)
+  def test_interrupt_wrapping_scheduler_io_propagates_and_closes_poller
     original_for_fd = IO.method(:for_fd)
-    before = eventpoll_fd_count
+    before = eventpoll_fd_count if poller == 'epoll' && File.directory?('/proc/self/fd')
+    calls = 0
 
     begin
-      redefine_io_for_fd { |*| raise wrapper_error, 'IO wrapper failed' }
-      assert_raise(wrapper_error) do
+      redefine_io_for_fd do |*args, **kwargs|
+        calls += 1
+        raise Interrupt, 'interrupted IO wrapper' if calls == 1
+        original_for_fd.call(*args, **kwargs)
+      end
+      assert_raise(Interrupt) do
         with_scheduler(RecordingScheduler.new) do
           multi = Curl::Multi.new
           begin
@@ -359,7 +394,8 @@ class TestCurbCurlMultiSocketPoller < Test::Unit::TestCase
       redefine_io_for_fd(original_for_fd)
     end
 
-    assert_equal before, eventpoll_fd_count
+    assert_equal 1, calls
+    assert_equal before, eventpoll_fd_count if before
   end
 
   private

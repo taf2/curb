@@ -475,13 +475,16 @@ static int postfield_is_unreserved(unsigned char c) {
          c == '-' || c == '.' || c == '_' || c == '~';
 }
 
-static size_t postfield_escaped_length(const unsigned char *ptr, long len) {
-  size_t out = 0;
+static long postfield_add_escaped_length(long total, const unsigned char *ptr, long len) {
   long i;
   for (i = 0; i < len; i++) {
-    out += postfield_is_unreserved(ptr[i]) ? 1 : 3;
+    int width = postfield_is_unreserved(ptr[i]) ? 1 : 3;
+    if (total > LONG_MAX - width) {
+      rb_raise(rb_eRangeError, "URL-encoded PostField is too large for a Ruby String");
+    }
+    total += width;
   }
-  return out;
+  return total;
 }
 
 static char *postfield_write_escaped(char *dst, const unsigned char *src, long len) {
@@ -516,7 +519,7 @@ static VALUE ruby_curl_postfield_to_str(VALUE self) {
   VALUE name = Qnil;
   VALUE name_utf8, content_utf8, result;
   long name_len, content_len;
-  size_t escaped_name_len, escaped_content_len, total_len;
+  long total_len;
   char *dst;
 
   TypedData_Get_Struct(self, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
@@ -568,22 +571,17 @@ static VALUE ruby_curl_postfield_to_str(VALUE self) {
     }
     /* Force content to UTF-8 before escaping */
     content_utf8 = rb_str_export_to_enc(tmpcontent, rb_utf8_encoding());
-    content_len = RSTRING_LEN(content_utf8);
+    content_len = RSTRING_LENINT(content_utf8);
   }
 
-  name_len = RSTRING_LEN(name_utf8);
-  escaped_name_len = postfield_escaped_length((const unsigned char *)RSTRING_PTR(name_utf8), name_len);
-  escaped_content_len = content_len > 0
-    ? postfield_escaped_length((const unsigned char *)RSTRING_PTR(content_utf8), content_len)
-    : 0;
-
-  if (escaped_name_len > (size_t)LONG_MAX - 1 ||
-      escaped_content_len > (size_t)LONG_MAX - 1 - escaped_name_len) {
-    rb_raise(rb_eRangeError, "URL-encoded PostField is too large for a Ruby String");
+  name_len = RSTRING_LENINT(name_utf8);
+  /* Reserve one byte for '=' before adding either encoded component. */
+  total_len = postfield_add_escaped_length(1, (const unsigned char *)RSTRING_PTR(name_utf8), name_len);
+  if (content_len > 0) {
+    total_len = postfield_add_escaped_length(total_len, (const unsigned char *)RSTRING_PTR(content_utf8), content_len);
   }
-  total_len = escaped_name_len + 1 + escaped_content_len;
 
-  result = rb_str_new(NULL, (long)total_len);
+  result = rb_str_new(NULL, total_len);
   dst = RSTRING_PTR(result);
   dst = postfield_write_escaped(dst, (const unsigned char *)RSTRING_PTR(name_utf8), name_len);
   *dst++ = '=';

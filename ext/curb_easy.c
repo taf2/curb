@@ -2026,10 +2026,6 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
 #else
   curl_easy_setopt(newrbce->curl, CURLOPT_PROGRESSDATA, newrbce);
 #endif
-  curl_easy_setopt(newrbce->curl, CURLOPT_READDATA, newrbce);
-#ifdef HAVE_CURLOPT_SEEKDATA
-  curl_easy_setopt(newrbce->curl, CURLOPT_SEEKDATA, newrbce);
-#endif
 #ifdef CURB_HAVE_OPENSOCKET_NETWORK_POLICY
   curl_easy_setopt(newrbce->curl, CURLOPT_OPENSOCKETFUNCTION, NULL);
   curl_easy_setopt(newrbce->curl, CURLOPT_OPENSOCKETDATA, NULL);
@@ -2200,6 +2196,9 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
   ruby_curl_easy_detach(self, rbce);
 
   opts_dup = rb_funcall(rbce->opts, rb_intern("dup"), 0);
+  if (rbce->max_body_bytes > 0) {
+    rb_hash_aset(opts_dup, rb_easy_hkey("max_body_bytes"), LL2NUM(rbce->max_body_bytes));
+  }
 
   ruby_curl_easy_cleanup(self, rbce);
   curl_easy_reset(rbce->curl);
@@ -4519,8 +4518,12 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   }
 #endif
 
+  VALUE allowed_hosts = rb_hash_aref(rbce->opts, sym_allowed_hosts);
+  if (!NIL_P(allowed_hosts) && RARRAY_LEN(allowed_hosts) == 0) {
+    rb_raise(eCurlErrUnsafeDestination, "empty host allowlist blocks all destinations");
+  }
 #ifdef CURB_HAVE_PREREQ_HOST_POLICY
-  if (!NIL_P(rb_hash_aref(rbce->opts, sym_allowed_hosts))) {
+  if (!NIL_P(allowed_hosts)) {
     curb_prepare_network_allowed_hosts(rbce);
     curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, curb_host_allowlist_prereq);
     curl_easy_setopt(curl, CURLOPT_PREREQDATA, rbce);
@@ -4588,13 +4591,13 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   {
     VALUE user_val = Qnil, pass_val = Qnil;
     const char *uname = curb_opt_ptr(rbce, sym_username, &user_val);
-    const char *upass = curb_opt_ptr(rbce, sym_password, &pass_val);
-    const char *upwd = curb_opt_ptr(rbce, sym_userpwd, &opt_val);
     curl_easy_setopt(curl, CURLOPT_USERNAME, uname);
+    const char *upass = curb_opt_ptr(rbce, sym_password, &pass_val);
     curl_easy_setopt(curl, CURLOPT_PASSWORD, upass);
+    const char *upwd = curb_opt_ptr(rbce, sym_userpwd, &opt_val);
     if (upwd) {
       curl_easy_setopt(curl, CURLOPT_USERPWD, upwd);
-    } else if (!uname && !upass) { /* don't set this even to NULL if we have set username and password */
+    } else if (NIL_P(user_val) && NIL_P(pass_val)) { /* USERPWD also clears the separate credentials */
       curl_easy_setopt(curl, CURLOPT_USERPWD, NULL);
     }
     RB_GC_GUARD(user_val);
@@ -4849,13 +4852,13 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     const char *cert = curb_opt_ptr(rbce, sym_cert, &opt_val);
     if (cert) {
       VALUE tmp = Qnil;
+      curl_easy_setopt(curl, CURLOPT_SSLCERT, cert);
+      RB_GC_GUARD(opt_val);
       const char *certtype = curb_opt_ptr(rbce, sym_certtype, &tmp);
       if (certtype) {
         curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, certtype);
         RB_GC_GUARD(tmp);
       }
-      curl_easy_setopt(curl, CURLOPT_SSLCERT, cert);
-      RB_GC_GUARD(opt_val);
       const char *certpass = curb_opt_ptr(rbce, sym_certpassword, &tmp);
       if (certpass) {
         curl_easy_setopt(curl, CURLOPT_SSLCERTPASSWD, certpass);

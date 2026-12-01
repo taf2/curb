@@ -218,9 +218,8 @@ static VALUE sym_body_data;
 static VALUE sym_header_data;
 static VALUE sym_stderr_io;
 static VALUE sym_autoclose;
-static VALUE str_mode_rw;
 static VALUE str_mode_r;
-static VALUE str_mode_w;
+static ID id_requests_ivar;
 static ID id_deferred_exception_ivar;
 static ID id_deferred_exception_source_id_ivar;
 static ID id_native_safety_signatures_ivar;
@@ -704,6 +703,7 @@ static VALUE ruby_curl_multi_alloc(VALUE klass) {
 
 static VALUE ruby_curl_multi_initialize(VALUE self) {
   ruby_curl_multi *rbcm;
+  VALUE requests, signatures;
 
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
 
@@ -711,6 +711,10 @@ static VALUE ruby_curl_multi_initialize(VALUE self) {
     rb_raise(rb_eRuntimeError, "Cannot initialize an active Curl::Multi handle during perform");
   }
 
+  requests = rb_ivar_get(self, id_requests_ivar);
+  signatures = rb_ivar_get(self, id_native_safety_signatures_ivar);
+  if (RB_TYPE_P(requests, T_HASH)) rb_hash_clear(requests);
+  if (RB_TYPE_P(signatures, T_HASH)) rb_hash_clear(signatures);
   ruby_curl_multi_init(rbcm);
 
   /*
@@ -1219,44 +1223,26 @@ static VALUE rb_curl_multi_run_completion_callbacks(VALUE argp) {
       args->rbce->callback_active = 0;
       stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
     }
-  } else if ((response_code >= 200 && response_code < 300) || response_code == 0) {
-    /* NOTE: we allow response_code == 0, in the case of non http requests e.g. reading from disk */
-    proc = rb_hash_aref(rbce->opts, sym_success_proc);
-    if (!NIL_P(proc)) {
+  } else if (((response_code >= 200 && response_code < 300) || response_code == 0) &&
+             !NIL_P(proc = rb_hash_aref(rbce->opts, sym_success_proc))) {
+    /* Non-HTTP transfers such as file reads can succeed with a zero status. */
+    callargs.proc = proc;
+    callargs.arg1 = args->easy;
+    callargs.arg2 = Qnil;
+    args->rbce->callback_active = 1;
+    rb_rescue(call_status_handler1, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
+    args->rbce->callback_active = 0;
+    stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
+  } else if (((response_code >= 300 && response_code < 400) || redirect_count > 0) &&
+             !NIL_P(proc = rb_hash_aref(rbce->opts, sym_redirect_proc))) {
+    if (rbce->follow_location || rbce->max_redirs != 0) {
       callargs.proc = proc;
       callargs.arg1 = args->easy;
-      callargs.arg2 = Qnil;
+      callargs.arg2 = rb_curl_easy_error(args->result);
       args->rbce->callback_active = 1;
-      rb_rescue(call_status_handler1, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
+      rb_rescue(call_status_handler2, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
       args->rbce->callback_active = 0;
       stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
-    } else if (redirect_count > 0 && (args->rbce->follow_location || args->rbce->max_redirs != 0)) {
-      proc = rb_hash_aref(rbce->opts, sym_redirect_proc);
-      if (!NIL_P(proc)) {
-        callargs.proc = proc;
-        callargs.arg1 = args->easy;
-        callargs.arg2 = rb_curl_easy_error(args->result);
-        args->rbce->callback_active = 1;
-        rb_rescue(call_status_handler2, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
-        args->rbce->callback_active = 0;
-        stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
-      }
-    }
-  } else if ((response_code >= 300 && response_code < 400) || redirect_count > 0) {
-    proc = rb_hash_aref(rbce->opts, sym_redirect_proc);
-    if (!NIL_P(proc)) {
-      /* Skip on_redirect callback if follow_location is false AND max_redirects is 0 */
-      if (!args->rbce->follow_location && args->rbce->max_redirs == 0) {
-        // Do nothing - skip the callback
-      } else {
-        callargs.proc = proc;
-        callargs.arg1 = args->easy;
-        callargs.arg2 = rb_curl_easy_error(args->result);
-        args->rbce->callback_active = 1;
-        rb_rescue(call_status_handler2, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
-        args->rbce->callback_active = 0;
-        stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
-      }
     }
   } else if (response_code >= 400 && response_code < 500) {
     proc = rb_hash_aref(rbce->opts, sym_missing_proc);
@@ -1779,17 +1765,7 @@ static VALUE multi_socket_create_io_mode(int fd, VALUE mode_str) {
 #endif
 }
 
-struct create_io_mode_args {
-  int fd;
-  VALUE mode_str;
-};
-
-static VALUE multi_socket_create_io_protected(VALUE argp) {
-  struct create_io_mode_args *a = (struct create_io_mode_args *)argp;
-  return multi_socket_create_io_mode(a->fd, a->mode_str);
-}
-
-static VALUE multi_socket_io_for_fd(multi_socket_ctx *ctx, int fd, int what) {
+static VALUE multi_socket_io_for_fd(multi_socket_ctx *ctx, int fd) {
   st_data_t val = 0;
   VALUE io = Qnil;
   if (ctx->rbcm && ctx->rbcm->socket_io_cache &&
@@ -1797,17 +1773,9 @@ static VALUE multi_socket_io_for_fd(multi_socket_ctx *ctx, int fd, int what) {
     io = (VALUE)val;
   }
   if (NIL_P(io)) {
-    /* Prefer "r+" so IN<->OUT transitions reuse the same IO wrapper without
-     * thrashing IO.for_fd; fall back to read/write mode for unidirectional fds. */
-    struct create_io_mode_args a = { fd, str_mode_rw };
-    int state = 0;
-    io = rb_protect(multi_socket_create_io_protected, (VALUE)&a, &state);
-    if (state != 0) {
-      VALUE fallback_mode = (what == CURL_POLL_IN) ? str_mode_r :
-                            (what == CURL_POLL_OUT) ? str_mode_w : str_mode_rw;
-      rb_set_errinfo(Qnil);
-      io = multi_socket_create_io_mode(fd, fallback_mode);
-    }
+    /* On POSIX, IO.for_fd with nil mode uses the descriptor's access mode.
+     * This covers sockets and unidirectional pipes in one call. */
+    io = multi_socket_create_io_mode(fd, Qnil);
     if (ctx->rbcm && ctx->rbcm->socket_io_cache) {
       st_insert(ctx->rbcm->socket_io_cache, (st_data_t)fd, (st_data_t)io);
       CURB_OBJ_WRITTEN(ctx->multi, Qundef, io);
@@ -1816,10 +1784,10 @@ static VALUE multi_socket_io_for_fd(multi_socket_ctx *ctx, int fd, int what) {
   return io;
 }
 
-struct io_for_fd_args { multi_socket_ctx *ctx; int fd; int what; };
+struct io_for_fd_args { multi_socket_ctx *ctx; int fd; };
 static VALUE multi_socket_io_for_fd_protected(VALUE argp) {
   struct io_for_fd_args *a = (struct io_for_fd_args *)argp;
-  return multi_socket_io_for_fd(a->ctx, a->fd, a->what);
+  return multi_socket_io_for_fd(a->ctx, a->fd);
 }
 
 #ifdef CURB_SOCKET_POLLER
@@ -1940,7 +1908,7 @@ static int build_io_select_arrays_i(st_data_t key, st_data_t val, st_data_t argp
   struct build_io_select_arrays_args *a = (struct build_io_select_arrays_args *)argp;
   int fd = (int)key;
   int what = (int)val;
-  struct io_for_fd_args io_args = { a->ctx, fd, what };
+  struct io_for_fd_args io_args = { a->ctx, fd };
   int io_state = 0;
   VALUE io;
 
@@ -2186,7 +2154,7 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
 	            did_timeout = 1;
 	            handled_wait = 1;
 	          } else {
-	            struct io_for_fd_args io_args = { ctx, wait_fd, wait_what };
+	            struct io_for_fd_args io_args = { ctx, wait_fd };
 	            int io_state = 0;
 	            VALUE io = rb_protect(multi_socket_io_for_fd_protected, (VALUE)&io_args, &io_state);
 	            if (io_state) rb_jump_tag(io_state);
@@ -2263,7 +2231,7 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
             did_timeout = 1;
             scheduler_wait_handled = 1;
           } else {
-            struct io_for_fd_args io_args = { ctx, wait_fd, wait_what };
+            struct io_for_fd_args io_args = { ctx, wait_fd };
             int io_state = 0;
             VALUE io = rb_protect(multi_socket_io_for_fd_protected, (VALUE)&io_args, &io_state);
             if (io_state) rb_jump_tag(io_state);
@@ -3006,12 +2974,8 @@ void init_curb_multi() {
   sym_stderr_io = ID2SYM(rb_intern("stderr_io"));
   sym_autoclose = ID2SYM(rb_intern("autoclose"));
 
-  str_mode_rw = rb_obj_freeze(rb_str_new_cstr("r+"));
-  rb_global_variable(&str_mode_rw);
   str_mode_r = rb_obj_freeze(rb_str_new_cstr("r"));
   rb_global_variable(&str_mode_r);
-  str_mode_w = rb_obj_freeze(rb_str_new_cstr("w"));
-  rb_global_variable(&str_mode_w);
   cRubyFiber = rb_const_get(rb_cObject, rb_intern("Fiber"));
   rb_global_variable(&cRubyFiber);
   cRubyRactor = Qnil;
@@ -3034,6 +2998,7 @@ void init_curb_multi() {
   id_io_wait = rb_intern("io_wait");
   id_deferred_exception_ivar = rb_intern("@__curb_deferred_exception");
   id_deferred_exception_source_id_ivar = rb_intern("@__curb_deferred_exception_source_id");
+  id_requests_ivar = rb_intern("@requests");
   id_native_safety_signatures_ivar = rb_intern("@__curb_native_safety_signatures");
   cCurlMulti = rb_define_class_under(mCurl, "Multi", rb_cObject);
 

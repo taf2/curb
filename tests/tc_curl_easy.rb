@@ -1876,6 +1876,22 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_equal "Curb-Easy/Ruby",curl.useragent
   end
 
+  def test_username_applied_before_password_coercion
+    omit('requires separate username and password options') unless Curl.const_defined?(:CURLOPT_USERNAME)
+    username = +'alice'
+    password = Object.new
+    password.define_singleton_method(:to_str) do
+      username.replace('other')
+      'pass'
+    end
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.http_auth_types = :basic
+    easy.username = username
+    easy.password = password
+    easy.perform
+    assert_equal "Basic #{['alice:pass'].pack('m0')}", $auth_header
+  end
+
   def test_username_password
     curl = Curl::Easy.new(TestServlet.url)
     curl.username = "foo"
@@ -1958,8 +1974,12 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   def test_easy_reset
     easy = Curl::Easy.new
     easy.url = TestServlet.url + "?query=foo"
+    easy.max_body_bytes = 1024
     easy.http_get
     settings = easy.reset
+    assert_equal 1024, settings[:max_body_bytes]
+    assert_nil easy.max_body_bytes
+    assert_false easy.reset.key?(:max_body_bytes)
     assert settings.key?(:url)
     assert settings.key?(:body_data)
     assert settings.key?(:header_data)

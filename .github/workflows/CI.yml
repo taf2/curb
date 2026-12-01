@@ -196,7 +196,6 @@ jobs:
             end
             puts "Resolved libcurl #{mode} -> #{ref} (#{sha})"
             File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |f|
-              f.puts "ref=#{ref}"
               f.puts "sha=#{sha}"
             end
           ' "${{ matrix.libcurl }}"
@@ -207,13 +206,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/libcurl
-          key: libcurl-ubuntu-${{ steps.curl_ref.outputs.os_version }}-${{ runner.arch }}-${{ steps.curl_ref.outputs.sha }}-v1
+          key: libcurl-ubuntu-${{ steps.curl_ref.outputs.os_version }}-${{ runner.arch }}-${{ steps.curl_ref.outputs.sha }}-v2
 
       - name: Build libcurl from source
         if: matrix.libcurl != 'system' && steps.curl_cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
         env:
-          CURL_REF: ${{ steps.curl_ref.outputs.ref }}
+          CURL_SHA: ${{ steps.curl_ref.outputs.sha }}
         run: |
           retry() {
             local max_attempts=3
@@ -236,8 +235,10 @@ jobs:
 
           src_dir="${RUNNER_TEMP}/curl-src"
           rm -rf "$src_dir" "$HOME/libcurl"
-          git clone --depth 1 --branch "$CURL_REF" https://github.com/curl/curl.git "$src_dir"
+          git init --quiet "$src_dir"
           cd "$src_dir"
+          git fetch --depth 1 https://github.com/curl/curl.git "$CURL_SHA"
+          git checkout --detach FETCH_HEAD
           autoreconf -fi
           ./configure \
             --prefix="$HOME/libcurl" \

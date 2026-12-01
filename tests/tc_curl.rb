@@ -44,6 +44,15 @@ class TestCurl < Test::Unit::TestCase
     assert_equal(url, Curl.urlalize(url, nil))
   end
 
+  def test_get_validates_and_normalizes_urls_without_query_params
+    [nil, {}].each do |params|
+      assert_equal 'http://example.com', Curl.urlalize('HTTP://example.com:80', params)
+      assert_raise(URI::InvalidURIError) do
+        Curl.get('http://bad host/', params) { flunk 'invalid URL reached the request block' }
+      end
+    end
+  end
+
   def test_urlalize_with_extra_params
     url_no_params = 'http://localhost/test'
     url_with_params = 'http://localhost/test?a=1'

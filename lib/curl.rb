@@ -218,12 +218,7 @@ module Curl
     end
 
     def normalize_optional_list(values)
-      return nil if values.nil?
-
-      list = Array(values)
-      return nil if list.empty?
-
-      list
+      Array(values) unless values.nil?
     end
 
     def normalize_allowed_host(host)
@@ -405,11 +400,6 @@ module Curl
   end
 
   def self.apply_allowed_hosts!(easy, allowed_hosts, allowed_hosts_lookup = nil)
-    if easy.respond_to?(:follow_location?) && easy.follow_location? &&
-       !HAS_CURLOPT_PREREQFUNCTION
-      raise NotImplementedError, "redirect-aware host allowlists require CURLOPT_PREREQFUNCTION support"
-    end
-
     raw_url = easy.url
     if raw_url.is_a?(String) && SIMPLE_HTTP_HOST_RE.match?(raw_url)
       start = raw_url.getbyte(4) == 58 ? 7 : 8
@@ -432,6 +422,11 @@ module Curl
     unless allowed
       raise Curl::Err::UnsafeDestinationError,
             "URL host #{host.inspect} is not allowed by safe mode host allowlist"
+    end
+
+    if easy.respond_to?(:follow_location?) && easy.follow_location? &&
+       !HAS_CURLOPT_PREREQFUNCTION
+      raise NotImplementedError, "redirect-aware host allowlists require CURLOPT_PREREQFUNCTION support"
     end
 
     easy.allowed_hosts = allowed_hosts if easy.respond_to?(:allowed_hosts=)
@@ -851,11 +846,6 @@ module Curl
   end
 
   def self.urlalize(url, params=nil)
-    if params.nil? || params.empty?
-      return url if url.is_a?(String)
-      return url.to_s if url.is_a?(URI::Generic)
-    end
-
     uri = URI(url)
     # early return if we didn't specify any extra params
     return uri.to_s if params.nil? || params.empty?

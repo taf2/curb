@@ -458,6 +458,31 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     assert_match(/outside allowed CIDR ranges/, easy.unsafe_destination_error)
   end
 
+  def test_safe_bang_preserves_empty_host_allowlist
+    port, log = scripted_server { |_| ok_response }
+    Curl.safe! do |config|
+      config.network_policy = :none
+      config.allowed_hosts = []
+    end
+    assert_raise(Curl::Err::UnsafeDestinationError) do
+      Curl.get("http://127.0.0.1:#{port}/") { |easy| easy.follow_location = true }
+    end
+    assert_empty drain(log)
+  end
+
+  def test_safe_bang_passes_empty_cidr_allowlist_to_native_handle
+    require_public_network_policy!
+    Curl.safe! { |config| config.allowed_cidrs = [] }
+    multi = Curl::Multi.new
+    easy = Curl::Easy.new('http://1.1.1.1/')
+    multi.add(easy)
+    assert_equal [], easy.allowed_cidrs
+    multi.perform
+    assert_match(/outside allowed CIDR ranges/, easy.unsafe_destination_error)
+  ensure
+    multi.close if multi
+  end
+
   # --- put_data= type safety and chunked IO handling -----------------------
 
   def test_put_data_rejects_non_hash_headers_without_crashing
@@ -517,7 +542,7 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
 
   # --- Curl::Multi.http handle isolation, public_send, and validation ------
 
-  def test_multi_http_resets_reused_handles_and_rejects_private_setters
+  def test_multi_http_isolates_headers_and_rejects_private_setters
     port, log = scripted_server { |_| ok_response }
     urls = [
       { :url => "http://127.0.0.1:#{port}/second", :method => :get },
@@ -548,6 +573,45 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     end
   end
 
+  def test_multi_http_keeps_learned_cookies_with_the_originating_request
+    port, log = scripted_server do |path|
+      if path == '/start'
+        "HTTP/1.1 302 Found\r\nLocation: /landing\r\nSet-Cookie: session=first; Path=/\r\nContent-Length: 0\r\n\r\n"
+      else
+        ok_response
+      end
+    end
+    base = "http://127.0.0.1:#{port}"
+    requests = [
+      { url: "#{base}/next", enable_cookies: true },
+      { url: "#{base}/start", enable_cookies: true, follow_location: true }
+    ]
+    Curl::Multi.http(requests, max_connects: 1)
+    entries = drain(log)
+    assert_equal %w[/start /landing /next], entries.map(&:first)
+    assert_include entries[1].last, 'Cookie: session=first'
+    assert_empty entries[2].last.grep(/\ACookie:/i)
+  end
+
+  def test_followed_redirect_dispatches_final_error_when_no_redirect_handler
+    port, _log = scripted_server do |path|
+      if path.start_with?('/start/')
+        redirect_response("/#{path.split('/').last}")
+      else
+        "HTTP/1.1 #{path[1..-1]} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+      end
+    end
+    callbacks = []
+    [404, 500].each do |status|
+      easy = Curl::Easy.new("http://127.0.0.1:#{port}/start/#{status}")
+      easy.follow_location = true
+      easy.on_missing { |c, _| callbacks << [:missing, c.response_code] }
+      easy.on_failure { |c, _| callbacks << [:failure, c.response_code] }
+      easy.perform
+    end
+    assert_equal [[:missing, 404], [:failure, 500]], callbacks
+  end
+
   # --- download unknown options must not silently drop :download_dir -------
 
   def test_download_rejects_unknown_option_keys_instead_of_dropping_download_dir
@@ -570,6 +634,14 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
           assert_empty Dir.children(safe_dir)
         end
       end
+    end
+  end
+
+  def test_multi_download_accepts_empty_index_map_with_options
+    port, _log = scripted_server { |_| ok_response('downloaded') }
+    Dir.mktmpdir do |dir|
+      Curl::Multi.download(["http://127.0.0.1:#{port}/derived.txt"], {}, {}, {}, { download_dir: dir })
+      assert_equal 'downloaded', File.read(File.join(dir, 'derived.txt'))
     end
   end
 
@@ -738,6 +810,7 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     easy1 = Curl::Easy.new("http://127.0.0.1:#{port}/1")
     easy2 = Curl::Easy.new("http://127.0.0.1:#{port}/2")
 
+    easy1.allowed_hosts = ['127.0.0.1']
     multi1.add(easy1)
     multi2.add(easy2)
     multi1.__send__(:_remove, easy2)
@@ -748,6 +821,11 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     # Re-initializing multi1 must detach easy1 cleanly without leaking or crashing.
     multi1.__send__(:initialize)
     assert_nil easy1.multi
+    assert_predicate multi1, :idle?
+    assert_empty multi1.__send__(:__curb_native_safety_signatures)
+    multi1.add(easy1)
+    multi1.perform
+    assert_equal 200, easy1.response_code
     multi2.perform
     assert_equal 200, easy2.response_code
   ensure
@@ -833,7 +911,7 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     multi.close if multi
   end
 
-  def test_gc_compaction_during_active_multi_and_socket_perform
+  def test_gc_compaction_during_active_multi
     omit('GC.verify_compaction_references unavailable') unless GC.respond_to?(:verify_compaction_references)
 
     port, _log = scripted_server { |_| ok_response('compact-ok' * 128) }
@@ -849,41 +927,24 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     easies[0].on_body do |chunk|
       unless compacted_in_body
         compacted_in_body = true
-        GC.verify_compaction_references(expand_heap: true, toward: :empty)
+        CurbTestGC.verify_compaction_references
       end
       chunk.bytesize
     end
     easies[0].on_complete do |completed|
       unless compacted_in_complete
         compacted_in_complete = true
-        GC.verify_compaction_references(expand_heap: true, toward: :empty)
+        CurbTestGC.verify_compaction_references
       end
       assert_equal 200, completed.response_code
     end
 
     easies.each { |e| multi.add(e) }
-    GC.verify_compaction_references(expand_heap: true, toward: :empty)
+    CurbTestGC.verify_compaction_references
     multi.perform
     assert compacted_in_body
     assert compacted_in_complete
     easies.each { |e| assert_equal 200, e.response_code }
-
-    # Also exercise _socket_perform (socket_io_cache + socket_poller_io compaction).
-    if multi.respond_to?(:_socket_perform, true)
-      e_sock = Curl::Easy.new("http://127.0.0.1:#{port}/sock-compact")
-      sock_compacted = false
-      e_sock.on_body do |chunk|
-        unless sock_compacted
-          sock_compacted = true
-          GC.verify_compaction_references(expand_heap: true, toward: :empty)
-        end
-        chunk.bytesize
-      end
-      multi.add(e_sock)
-      multi.__send__(:_socket_perform)
-      assert sock_compacted
-      assert_equal 200, e_sock.response_code
-    end
 
     GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
   ensure
@@ -903,7 +964,7 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     upload_easy = Curl::Easy.new(TestServlet.url)
     upload_easy.put_data = StringIO.new(+'put-compaction-body')
 
-    GC.verify_compaction_references(expand_heap: true, toward: :empty)
+    CurbTestGC.verify_compaction_references
 
     assert_equal 'alpha=one%3Dtwo%26three', pf_static.to_s
     cloned.http_post(pf_static, pf_dynamic)

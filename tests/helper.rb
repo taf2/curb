@@ -100,6 +100,16 @@ end
 
 Test::Unit::TestCase.prepend(CurbTestResourceCleanup)
 
+module CurbTestGC
+  def self.verify_compaction_references
+    if (RUBY_VERSION.split('.').first(2).map(&:to_i) <=> [3, 2]) >= 0
+      GC.verify_compaction_references(toward: :empty, expand_heap: true)
+    else
+      GC.verify_compaction_references(toward: :empty, double_heap: true)
+    end
+  end
+end
+
 #
 # Simple test server to record number of times a request is sent/recieved of a specific
 # request type, e.g. GET,POST,PUT,DELETE
