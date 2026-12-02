@@ -7,13 +7,17 @@
 * [rubydoc rdoc](http://www.rubydoc.info/github/taf2/curb/)
 * [github project](http://github.com/taf2/curb/tree/master)
 
-Curb (probably CUrl-RuBy or something) provides Ruby-language bindings for the
-libcurl(3), a fully-featured client-side URL transfer library.
-cURL and libcurl live at [https://curl.se/libcurl/](https://curl.se/libcurl/) .
+Curb (CUrl-RuBy) provides fast, native Ruby C-extension bindings for
+[libcurl(3)](https://curl.se/libcurl/), supporting both libcurl's `easy` and
+`multi` interfaces for HTTP/1.1, HTTP/2, HTTPS, FTP/FTPS, and more.
 
-Curb is a work-in-progress, and currently only supports libcurl's `easy` and `multi` modes.
+## Why Curb?
 
-A big advantage to Curb over all other known ruby http libraries is it's ability to handle timeouts without the use of threads.
+* **Native C-extension speed** — Direct bindings to `libcurl` with minimal overhead, persistent connections (Keep-Alive), HTTP/2 multiplexing, streaming, and non-blocking timeouts without spawning Ruby threads.
+* **Modern Ruby concurrency** — Integrates with Ruby's **Fiber Scheduler** (ready for `async` / Falcon via native `epoll`/`kqueue` socket polling), supports **Ractors** (see [Ractor support](#ractor-support)), and releases the GVL during network I/O.
+* **Built-in SSRF & protocol hardening** — Opt into `Curl.safe!` or `Curl.safe_get` / `Curl.safe_post` for public-network enforcement, protocol allowlists, response-size caps, timeout defaults, and redirect limits (see [Security considerations](#security-considerations)).
+* **Parallel & batch transfers** — High-throughput concurrent requests via `Curl::Multi` (`Curl::Multi.get`, `Curl::Multi.post`, `Curl::Multi.download`, or custom handle management).
+* **Battle-tested & actively maintained** — Valgrind-verified memory and GC-compaction safety, tested across Ruby 2.6–4.0 on Linux, macOS, and Windows, and continuously tested against libcurl 7.x through bleeding-edge `master`.
 
 ## License
 
