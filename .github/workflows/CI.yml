@@ -34,7 +34,7 @@ jobs:
     name: ${{ matrix.os }} Ruby ${{ matrix.ruby }}
     continue-on-error: ${{ matrix.ruby == 'head' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Linux deps
       - name: Install libcurl (Linux)
@@ -129,7 +129,7 @@ jobs:
     name: ${{ matrix.label }} (Ruby ${{ matrix.ruby }})
     continue-on-error: ${{ matrix.continue_on_error || false }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ruby/setup-ruby@v1
         with:
@@ -203,7 +203,7 @@ jobs:
       - name: Cache built libcurl
         id: curl_cache
         if: matrix.libcurl != 'system'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/libcurl
           key: libcurl-ubuntu-${{ steps.curl_ref.outputs.os_version }}-${{ runner.arch }}-${{ steps.curl_ref.outputs.sha }}-v2
@@ -290,7 +290,7 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       
       - name: Install system dependencies
         run: |
@@ -317,7 +317,7 @@ jobs:
           bundle exec rake coverage_report
       
       - name: Upload Ruby coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           files: ./coverage/lcov/curb.lcov
           flags: ruby
@@ -326,7 +326,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
       
       - name: Upload C coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           files: ./coverage_c/coverage_filtered.info
           flags: c
@@ -335,7 +335,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
       
       - name: Archive coverage reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coverage-reports
