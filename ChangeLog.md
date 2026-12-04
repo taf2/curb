@@ -1,4 +1,35 @@
 # ChangeLog
+## 1.6.0
+* Behavior changes:
+  * `Curl::Easy#ssl_verify_host = true` now maps to `2` (instead of `1`, which libcurl >= 7.28.1 rejects); integer `1` is promoted to `2`, invalid values (such as `256` or `-1`) now raise `ArgumentError` instead of silently truncating to `0`, and `CURLOPT_SSL_VERIFYHOST` errors are checked (while tolerating non-SSL libcurl builds).
+  * Empty allowlists (`allowed_hosts = []`, `allowed_cidrs = []`, and `allowed_proxy_hosts = []`) now fail closed and block destinations/proxies instead of being treated as unset (assign `nil` to unset an allowlist).
+  * CR, LF, and NUL characters in `encoding` (`Accept-Encoding`), `CURLOPT_RANGE`, `ftp_commands`, `CURLOPT_FTP_ALTERNATIVE_TO_USER`, and `CURLOPT_FTP_ACCOUNT` now raise `ArgumentError`.
+  * `Curl::Multi.http` now dispatches options with `public_send` (rejecting private setters), requires `max_connects` to be a positive integer, no longer mutates the caller's `urls_with_config` or `multi_options`, and creates a fresh `Curl::Easy` per queued request to prevent cookie/header/option leakage across requests while retaining `Curl::Multi` connection pooling.
+  * `Curl::Multi#pipeline=` now returns the Ruby argument instead of raw C integers (`1`/`0`).
+* Add full GC write-barrier protection (`RUBY_TYPED_WB_PROTECTED`) and movable compaction (`dcompact`) support to all four native TypedData classes (`Curl::Easy`, `Curl::Multi`, `Curl::PostField`, and `Curl::Upload`), using allocation-free `st_foreach_with_replace` for attached handles and cached socket IOs while keeping borrowed POST buffers pinned on libcurl builds without `CURLOPT_COPYPOSTFIELDS`.
+* Harden native GC teardown, libcurl callbacks, cloning, and `Curl::Multi` lifecycle:
+  * Track multi attachment via a pure C pointer so `RUBY_TYPED_FREE_IMMEDIATELY` `dfree` callbacks never dereference Ruby `VALUE`s during lazy sweep, and guarantee attachment table cleanup even if `curl_multi_remove_handle` returns an error.
+  * Wrap all libcurl-invoked Ruby callbacks (default body/header buffers, read/seek, body/header procs, progress/xferinfo, debug) in `rb_protect` with `T_IMEMO`-safe `rb_errinfo()` handling so non-`StandardError` exceptions and non-local jumps (`throw`/`break`/`return`) cannot unwind across libcurl frames or corrupt deferred-exception state.
+  * Use plain C `malloc`/`free` inside `CURLOPT_PREREQFUNCTION` so libcurl's prereq callback never invokes Ruby's allocator or GC.
+  * Wrap `Curl::Easy#clone` before duplicating native resources, detach borrowed pointers upfront, rebind duplicated `curl_slist`s and callback userdata (keeping read/seek callbacks paired with their userdata), and preserve subclasses.
+  * Block re-entrant `multi=`, `add`, and `setup` during callbacks and setup; ignore unattached handles in `_remove`; clear attached handles, request tracking, safety signatures, and deferred exceptions on `Curl::Multi` re-initialization; and close `Curl::Multi` deterministically if option setup raises in `Curl::Multi.http`.
+  * Store the Fiber-scheduler socket IO cache in a C `st_table` on `Curl::Multi` (eliminating Ruby API calls from libcurl's socket callback), construct `IO.for_fd` atomically with `autoclose: false`, and free `ready_fds` if `rb_io_descriptor` raises during `io_select` dispatch.
+* Optimize C extension and Ruby hot paths to reduce per-request allocations:
+  * Encode `Curl::PostField#to_s` directly with an RFC 3986 percent-encoder into a single pre-sized Ruby `String` instead of creating and destroying a `CURL` handle per call.
+  * Pre-intern hot Symbols, method IDs, frozen header keys, and `CURLOPT_*` symbol lookups; cache `max_body_bytes` natively; and build header/cookie `curl_slist`s directly via `rb_hash_foreach`/array loops with a stack buffer.
+  * Add fast paths for safe-mode host/protocol checks, `Curl.urlalize`, `Curl.postalize`, and `Curl::Multi#perform` safety signature tracking.
+* Fix bugs and security edge cases:
+  * Check return codes for `CURLOPT_PROTOCOLS*` and `CURLOPT_REDIR_PROTOCOLS*` so invalid protocol strings raise and cannot leave `protocols_set` enabled to bypass `:public` `file://` checks.
+  * Fix `connect_timeout` being overwritten to `0` by `CURLOPT_CONNECTTIMEOUT_MS` when `connect_timeout_ms` is unset.
+  * Fix `Curl::Easy#put_data=` rejecting all non-`Hash` headers (preventing type-confusion crashes), fix a `Qnil` truthiness check that truncated chunked uploads with a preset `Transfer-Encoding` header to 0 bytes, and reset `CURLOPT_INFILESIZE(_LARGE)` when unset.
+  * Anchor `Curl::Easy#status` to line start (preventing header spoofing and quadratic regex backtracking) and support HTTP/2 status lines without a reason phrase.
+  * Fix `Curl::Easy.download` and `Curl::Multi.download` so unknown keys in download option hashes no longer silently drop `:download_dir` (with opt-in `strict: true` to raise `ArgumentError` on unknown keys), while preserving integer-indexed and empty `download_paths` hashes.
+  * Fix `CURLOPT_PROXYUSERNAME` and `CURLOPT_PROXYPASSWORD` constant definitions in `ext/curb.c` (previously mapped to `CURLOPT_PASSWORD`).
+  * Defer `CURLOPT_CUSTOMREQUEST` until `rb_ensure` in `http_patch`/`http_put` so errors do not leak custom HTTP methods, and guard request restoration with `native_active`.
+* CI & tests:
+  * Fix cookielist header assertions on libcurl >= 8.24 (#490).
+  * Add a multi-libcurl CI matrix (Ubuntu 22.04 7.x, Ubuntu 24.04 8.5.x, latest release/RC, and libcurl `master`) and extensive regression coverage for security hardening, GC write barriers, and compaction.
+
 ## 1.5.1
 
 * Fix GC rooting during `Curl::Easy` allocation and cloning, preserve POST buffers on older libcurl builds, and harden allowlist parsing and native object cleanup. Oversized inputs to URL encoding and decoding now raise `RangeError`.

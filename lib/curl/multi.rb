@@ -99,8 +99,6 @@ module Curl
       # blk: a callback, that yeilds when a handle is completed
       #
       def http(urls_with_config, multi_options={}, &blk)
-        m = Curl::Multi.new
-
         queue = urls_with_config.dup
         opts = multi_options.dup
 
@@ -112,9 +110,7 @@ module Curl
         opts[:max_connects] = max_connects
 
         free_slots = max_connects
-
-        # configure the multi handle
-        opts.each { |k,v| m.public_send("#{k}=", v) }
+        m = Curl::Multi.new
 
         add_request = proc do |conf|
           c       = conf.dup # avoid being destructive to input
@@ -181,6 +177,9 @@ module Curl
         end
 
         begin
+          # configure the multi handle
+          opts.each { |k,v| m.public_send("#{k}=", v) }
+
           fill_slots.call
           if queue.empty?
             m.idle? ? true : m.perform

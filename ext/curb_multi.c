@@ -715,6 +715,8 @@ static VALUE ruby_curl_multi_initialize(VALUE self) {
   signatures = rb_ivar_get(self, id_native_safety_signatures_ivar);
   if (RB_TYPE_P(requests, T_HASH)) rb_hash_clear(requests);
   if (RB_TYPE_P(signatures, T_HASH)) rb_hash_clear(signatures);
+  clear_multi_deferred_exception_if_any(self);
+  clear_multi_deferred_exception_source_id_if_any(self);
   ruby_curl_multi_init(rbcm);
 
   /*

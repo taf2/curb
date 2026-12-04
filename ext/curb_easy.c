@@ -2100,9 +2100,9 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   }
 
   if (newrbce->opts != Qnil) {
-    VALUE upload = rb_hash_aref(newrbce->opts, rb_easy_hkey("upload"));
+    VALUE upload = rb_hash_aref(newrbce->opts, sym_upload);
     if (!NIL_P(upload)) {
-      rb_hash_aset(newrbce->opts, rb_easy_hkey("upload"), duplicate_upload(upload));
+      rb_hash_aset(newrbce->opts, sym_upload, duplicate_upload(upload));
       curl_easy_setopt(newrbce->curl, CURLOPT_READFUNCTION, (curl_read_callback)read_data_handler);
       curl_easy_setopt(newrbce->curl, CURLOPT_READDATA, newrbce);
 #ifdef HAVE_CURLOPT_SEEKFUNCTION
@@ -2197,7 +2197,7 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
   ruby_curl_easy_check_idle(rbce);
   ruby_curl_easy_detach(self, rbce);
 
-  opts_dup = rb_funcall(rbce->opts, rb_intern("dup"), 0);
+  opts_dup = rb_funcall(rbce->opts, idDup, 0);
   if (rbce->max_body_bytes > 0) {
     rb_hash_aset(opts_dup, rb_easy_hkey("max_body_bytes"), LL2NUM(rbce->max_body_bytes));
   }
@@ -6523,10 +6523,16 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_ALTERNATIVE_TO_USER
-  case CURLOPT_FTP_ALTERNATIVE_TO_USER:
-    if (!NIL_P(val)) curb_check_header_line(StringValue(val), "FTP alternative-to-user command");
-    curl_easy_setopt(rbce->curl, CURLOPT_FTP_ALTERNATIVE_TO_USER, NIL_P(val) ? NULL : StringValueCStr(val));
-    break;
+  case CURLOPT_FTP_ALTERNATIVE_TO_USER: {
+    if (!NIL_P(val)) {
+      VALUE cmd_str = StringValue(val);
+      curb_check_header_line(cmd_str, "FTP alternative-to-user command");
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ALTERNATIVE_TO_USER, StringValueCStr(cmd_str));
+      RB_GC_GUARD(cmd_str);
+    } else {
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ALTERNATIVE_TO_USER, NULL);
+    }
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_SKIP_PASV_IP
   case CURLOPT_FTP_SKIP_PASV_IP:
@@ -6544,10 +6550,16 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_ACCOUNT
-  case CURLOPT_FTP_ACCOUNT:
-    if (!NIL_P(val)) curb_check_header_line(StringValue(val), "FTP account");
-    curl_easy_setopt(rbce->curl, CURLOPT_FTP_ACCOUNT, NIL_P(val) ? NULL : StringValueCStr(val));
-    break;
+  case CURLOPT_FTP_ACCOUNT: {
+    if (!NIL_P(val)) {
+      VALUE acct_str = StringValue(val);
+      curb_check_header_line(acct_str, "FTP account");
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ACCOUNT, StringValueCStr(acct_str));
+      RB_GC_GUARD(acct_str);
+    } else {
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ACCOUNT, NULL);
+    }
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_FILEMETHOD
   case CURLOPT_FTP_FILEMETHOD:

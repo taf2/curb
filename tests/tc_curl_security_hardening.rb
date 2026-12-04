@@ -584,6 +584,21 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     end
 
     assert_equal true, Curl::Multi.http([])
+
+    created_multi = nil
+    orig_new = Curl::Multi.method(:new)
+    Curl::Multi.singleton_class.define_method(:new) do |*a, &b|
+      created_multi = orig_new.call(*a, &b)
+    end
+    begin
+      assert_raise(NoMethodError) do
+        Curl::Multi.http([{ :url => "http://127.0.0.1:#{port}/" }], { :nonexistent_multi_opt => 1 })
+      end
+      assert_not_nil created_multi
+      assert_raise(Curl::Err::MultiBadHandle) { created_multi.__send__(:_remove, Curl::Easy.new) }
+    ensure
+      Curl::Multi.singleton_class.remove_method(:new)
+    end
   end
 
   def test_multi_http_keeps_learned_cookies_with_the_originating_request
@@ -845,11 +860,16 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     assert_equal multi2, easy2.multi
     assert_equal 1, multi1.requests.size
 
-    # Re-initializing multi1 must detach easy1 cleanly without leaking or crashing.
+    # Re-initializing multi1 must detach easy1 cleanly without leaking or crashing,
+    # and clear any stashed deferred exception state.
+    multi1.instance_variable_set(:@__curb_deferred_exception, RuntimeError.new('stale'))
+    multi1.instance_variable_set(:@__curb_deferred_exception_source_id, easy1.object_id)
     multi1.__send__(:initialize)
     assert_nil easy1.multi
     assert_predicate multi1, :idle?
     assert_empty multi1.__send__(:__curb_native_safety_signatures)
+    assert_false multi1.instance_variable_defined?(:@__curb_deferred_exception)
+    assert_false multi1.instance_variable_defined?(:@__curb_deferred_exception_source_id)
     multi1.add(easy1)
     multi1.perform
     assert_equal 200, easy1.response_code
