@@ -10,6 +10,10 @@ on:
     - cron: '0 8 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     strategy:
@@ -40,30 +44,17 @@ jobs:
       - name: Install libcurl (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 20
-        run: |
-          retry() {
-            local max_attempts=3
-            local attempt=1
-
-            until "$@"; do
-              if [ "$attempt" -ge "$max_attempts" ]; then
-                return 1
-              fi
-
-              attempt=$((attempt + 1))
-              sleep 10
-            done
-          }
-
-          retry timeout 420s sudo apt-get -o Acquire::Retries=3 -o Dpkg::Lock::Timeout=120 update
-          retry timeout 420s sudo apt-get -o Dpkg::Lock::Timeout=120 install \
-            -y --no-install-recommends \
-            libcurl4 libcurl3-gnutls libcurl4-openssl-dev
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libcurl4 libcurl3-gnutls libcurl4-openssl-dev
 
       - name: Install valgrind
         if: runner.os == 'Linux' && matrix.ruby == '4.0'
         timeout-minutes: 10
-        run: sudo apt-get -o Dpkg::Lock::Timeout=120 install -y --no-install-recommends valgrind
+        uses: ./.github/actions/apt-install
+        with:
+          packages: valgrind
+          update: 'false'
 
       # macOS deps
       - name: Install libcurl (macOS)
@@ -139,25 +130,9 @@ jobs:
       - name: Install system libcurl (Linux)
         if: matrix.libcurl == 'system'
         timeout-minutes: 20
-        run: |
-          retry() {
-            local max_attempts=3
-            local attempt=1
-
-            until "$@"; do
-              if [ "$attempt" -ge "$max_attempts" ]; then
-                return 1
-              fi
-
-              attempt=$((attempt + 1))
-              sleep 10
-            done
-          }
-
-          retry timeout 420s sudo apt-get -o Acquire::Retries=3 -o Dpkg::Lock::Timeout=120 update
-          retry timeout 420s sudo apt-get -o Dpkg::Lock::Timeout=120 install \
-            -y --no-install-recommends \
-            libcurl4-openssl-dev
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libcurl4-openssl-dev
 
       - name: Resolve libcurl ref
         id: curl_ref
@@ -208,31 +183,19 @@ jobs:
           path: ~/libcurl
           key: libcurl-ubuntu-${{ steps.curl_ref.outputs.os_version }}-${{ runner.arch }}-${{ steps.curl_ref.outputs.sha }}-v2
 
+      - name: Install libcurl build dependencies
+        if: matrix.libcurl != 'system' && steps.curl_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/apt-install
+        with:
+          packages: autoconf automake libtool pkg-config libssl-dev zlib1g-dev libpsl-dev
+
       - name: Build libcurl from source
         if: matrix.libcurl != 'system' && steps.curl_cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
         env:
           CURL_SHA: ${{ steps.curl_ref.outputs.sha }}
         run: |
-          retry() {
-            local max_attempts=3
-            local attempt=1
-
-            until "$@"; do
-              if [ "$attempt" -ge "$max_attempts" ]; then
-                return 1
-              fi
-
-              attempt=$((attempt + 1))
-              sleep 10
-            done
-          }
-
-          retry timeout 420s sudo apt-get -o Acquire::Retries=3 -o Dpkg::Lock::Timeout=120 update
-          retry timeout 420s sudo apt-get -o Dpkg::Lock::Timeout=120 install \
-            -y --no-install-recommends \
-            autoconf automake libtool pkg-config libssl-dev zlib1g-dev libpsl-dev
-
           src_dir="${RUNNER_TEMP}/curl-src"
           rm -rf "$src_dir" "$HOME/libcurl"
           git init --quiet "$src_dir"
@@ -293,9 +256,10 @@ jobs:
       - uses: actions/checkout@v7
       
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libcurl4 libcurl3-gnutls libcurl4-openssl-dev lcov
+        timeout-minutes: 20
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libcurl4 libcurl3-gnutls libcurl4-openssl-dev lcov
       
       - uses: ruby/setup-ruby@v1
         with:
