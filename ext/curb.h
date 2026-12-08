@@ -52,11 +52,11 @@
 #include "curb_macros.h"
 
 // These should be managed from the Rake 'release' task.
-#define CURB_VERSION   "1.5.1"
-#define CURB_VER_NUM   1051
+#define CURB_VERSION   "1.6.0"
+#define CURB_VER_NUM   1060
 #define CURB_VER_MAJ   1
-#define CURB_VER_MIN   5
-#define CURB_VER_MIC   1
+#define CURB_VER_MIN   6
+#define CURB_VER_MIC   0
 #define CURB_VER_PATCH 0
 
 

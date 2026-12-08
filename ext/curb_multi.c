@@ -645,6 +645,8 @@ static void ruby_curl_multi_init(ruby_curl_multi *rbcm) {
   if (rbcm->attached) {
     rb_curl_multi_detach_all(rbcm);
   }
+  rbcm->active = 0;
+  rbcm->running = 0;
   if (rbcm->handle) {
     curl_multi_cleanup(rbcm->handle);
     rbcm->handle = NULL;
@@ -2002,6 +2004,17 @@ static int collect_io_select_ready_i(st_data_t key, st_data_t val, st_data_t arg
 
   return ST_CONTINUE;
 }
+
+static VALUE collect_io_select_ready_protected(VALUE argp) {
+  struct collect_io_select_ready_args *d = (struct collect_io_select_ready_args *)argp;
+  if (!RB_TYPE_P(d->readables, T_ARRAY)) d->readables = rb_ary_new();
+  if (!RB_TYPE_P(d->writables, T_ARRAY)) d->writables = rb_ary_new();
+  if (!RB_TYPE_P(d->exceptables, T_ARRAY)) d->exceptables = rb_ary_new();
+  if (d->ctx->sock_map) {
+    st_foreach(d->ctx->sock_map, collect_io_select_ready_i, (st_data_t)d);
+  }
+  return Qnil;
+}
 #endif
 #endif
 
@@ -2125,19 +2138,14 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
 	                  }
 	                }
 #else
-	                struct collect_io_select_ready_args d;
-	                if (!RB_TYPE_P(ready_readables, T_ARRAY)) ready_readables = rb_ary_new();
-	                if (!RB_TYPE_P(ready_writables, T_ARRAY)) ready_writables = rb_ary_new();
-	                if (!RB_TYPE_P(ready_exceptables, T_ARRAY)) ready_exceptables = rb_ary_new();
-	                d.ctx = ctx;
-	                d.readables = ready_readables;
-	                d.writables = ready_writables;
-	                d.exceptables = ready_exceptables;
-	                d.fds = ready_fds;
-	                d.capacity = ready_cap;
-	                d.count = 0;
-	                if (ctx->sock_map) {
-	                  st_foreach(ctx->sock_map, collect_io_select_ready_i, (st_data_t)&d);
+	                struct collect_io_select_ready_args d = {
+	                  ctx, ready_readables, ready_writables, ready_exceptables, ready_fds, ready_cap, 0
+	                };
+	                int collect_state = 0;
+	                rb_protect(collect_io_select_ready_protected, (VALUE)&d, &collect_state);
+	                if (collect_state != 0) {
+	                  xfree(ready_fds);
+	                  rb_jump_tag(collect_state);
 	                }
 	                ready_count = d.count;
 #endif
@@ -2420,6 +2428,12 @@ static VALUE ruby_curl_multi_socket_perform_impl(int argc, VALUE *argv, VALUE se
     clear_multi_deferred_exception_source_id_if_any(self);
   }
 
+#ifdef CURB_SOCKET_POLLER
+  /* Check scheduler presence before allocating native tables so a Ruby-level
+   * Fiber.scheduler call on Ruby 3.0 cannot leak ctx.sock_map if it raises. */
+  int use_poller = (curb_fiber_scheduler_current() != Qnil);
+#endif
+
   multi_socket_ctx ctx;
   ctx.multi = self;
   ctx.rbcm = rbcm;
@@ -2443,7 +2457,7 @@ static VALUE ruby_curl_multi_socket_perform_impl(int argc, VALUE *argv, VALUE se
   /* Only fiber-scheduler waits use the poller; thread-level waits keep using
    * rb_thread_fd_select. If it cannot be created the loop falls back to the
    * io_select/io_wait paths. */
-  if (curb_fiber_scheduler_current() != Qnil) {
+  if (use_poller) {
     ctx.poller_fd = multi_socket_poller_create();
   }
 #endif

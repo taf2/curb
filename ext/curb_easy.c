@@ -5504,7 +5504,7 @@ static VALUE ruby_curl_easy_perform_put(int argc, VALUE *argv, VALUE self) {
   /* If a single argument is given and it is a String or responds to read, use legacy behavior */
   else if (RARRAY_LEN(args_ary) == 1 &&
            (rb_type(rb_ary_entry(args_ary, 0)) == T_STRING ||
-            rb_respond_to(rb_ary_entry(args_ary, 0), rb_intern("read")))) {
+            rb_respond_to(rb_ary_entry(args_ary, 0), idRead))) {
     ruby_curl_easy_put_data_set(self, rb_ary_entry(args_ary, 0));
   }
   /* Otherwise, if multipart_form_post is true, use multipart logic */

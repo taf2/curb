@@ -1055,6 +1055,16 @@ class TestCurbCurlSecurityHardening < Test::Unit::TestCase
     assert_raise(Curl::Err::UnsafeDestinationError) do
       Curl.__send__(:apply_safety!, easy_with_proxy)
     end
+
+    # Even when allow_proxies is true, an explicit empty allowed_proxy_hosts list must fail closed.
+    Curl.safe! do |config|
+      config.network_policy = :public
+      config.allow_proxies = true
+      config.allowed_proxy_hosts = []
+    end
+    allow_proxy_value = :unset
+    Curl.__send__(:apply_safety!, easy)
+    assert_equal false, allow_proxy_value
   ensure
     Curl.__send__(:clear_safe!)
     easy.close if easy
