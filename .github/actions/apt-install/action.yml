@@ -1,0 +1,95 @@
+name: Install APT packages
+description: Install APT packages with timeout, retry, and Ubuntu mirror failover
+
+inputs:
+  packages:
+    description: Space-separated list of APT packages to install
+    required: true
+  update:
+    description: Whether to run apt-get update before installing
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Install APT packages
+      shell: bash
+      env:
+        APT_PACKAGES: ${{ inputs.packages }}
+        APT_UPDATE: ${{ inputs.update }}
+      run: |
+        set -euo pipefail
+
+        APT_OPTS=(
+          -o Acquire::Retries=2
+          -o Acquire::http::Timeout=15
+          -o Acquire::https::Timeout=15
+          -o Dpkg::Lock::Timeout=120
+        )
+
+        rotate_apt_mirrors() {
+          local mirror_file="/etc/apt/apt-mirrors.txt"
+          [ -f "$mirror_file" ] || return 1
+
+          local count
+          count=$(awk '!/^[[:space:]]*(#.*)?$/ { n++ } END { print n + 0 }' "$mirror_file")
+          if [ "$count" -le 1 ]; then
+            return 1
+          fi
+
+          local dropped
+          dropped=$(awk '!/^[[:space:]]*(#.*)?$/ { print; exit }' "$mirror_file")
+          echo "::warning::Dropping slow/failing APT mirror from ${mirror_file}: ${dropped}"
+
+          local tmp
+          tmp=$(mktemp)
+          awk '
+            !dropped && !/^[[:space:]]*(#.*)?$/ { dropped = 1; next }
+            { print }
+          ' "$mirror_file" > "$tmp"
+          sudo tee "$mirror_file" < "$tmp" > /dev/null
+          rm -f "$tmp"
+          return 0
+        }
+
+        apt_update() {
+          timeout 120s sudo env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" update
+        }
+
+        run_with_failover() {
+          local mode="$1"
+          shift
+          local max_attempts=3
+          local attempt=1
+
+          until "$@"; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              return 1
+            fi
+
+            attempt=$((attempt + 1))
+            rotate_apt_mirrors || true
+            sleep 5
+            if [ "$mode" = "download" ]; then
+              apt_update || true
+            fi
+          done
+        }
+
+        read -r -a packages <<< "$(tr '\n' ' ' <<< "$APT_PACKAGES")"
+        if [ "${#packages[@]}" -eq 0 ]; then
+          echo "No APT packages specified" >&2
+          exit 1
+        fi
+
+        if [ "$APT_UPDATE" = "true" ]; then
+          run_with_failover update apt_update
+        fi
+
+        run_with_failover download \
+          timeout 180s sudo env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install \
+            -y --no-install-recommends --download-only "${packages[@]}"
+
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install \
+          -y --no-install-recommends "${packages[@]}"
