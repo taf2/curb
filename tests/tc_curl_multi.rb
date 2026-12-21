@@ -1077,6 +1077,28 @@ class TestCurbCurlMulti < Test::Unit::TestCase
     end
   end
 
+  def test_multi_get_plain_fast_path
+    urls = Array.new(12) { |i| "#{TestServlet.url}?n=#{i}" }
+    original_urls = urls.dup
+    responses = []
+
+    Curl::Multi.get(urls, {}, { :max_connects => 4 }) do |curl|
+      assert_equal 200, curl.response_code
+      responses << curl.body_str
+    end
+
+    assert_equal original_urls, urls, 'Multi.get should not mutate caller urls array'
+    assert_equal 12, responses.length
+    assert responses.all? { |body| body.start_with?('GET') }
+
+    # Blockless call and empty array
+    assert Curl::Multi.get([])
+    assert_nothing_raised { Curl::Multi.get([TestServlet.url]) }
+
+    # Invalid max_connects validation matches Multi.http
+    assert_raise(ArgumentError) { Curl::Multi.get([TestServlet.url], {}, { :max_connects => 0 }) }
+  end
+
   def test_multi_easy_download_01
     # test collecting response buffers to file e.g. on_body
     root_uri = 'http://127.0.0.1:9129/ext/'

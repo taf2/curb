@@ -24,13 +24,68 @@ module Curl
       #   end
       #
       # Blocking call to fetch multiple url's in parallel.
-      def get(urls, easy_options={}, multi_options={}, &blk)
+      def get(urls, easy_options=nil, multi_options=nil, &blk)
+        if easy_options.nil? || (easy_options.is_a?(Hash) && easy_options.empty?)
+          return get_plain(urls, multi_options, &blk)
+        end
+
         url_confs = []
         urls.each do|url|
           url_confs << {:url => url, :method => :get}.merge(easy_options)
         end
-        self.http(url_confs, multi_options) {|c,code,method| blk.call(c) if blk }
+        self.http(url_confs, multi_options || {}) {|c,code,method| blk.call(c) if blk }
       end
+
+      def get_plain(urls, multi_options=nil, &blk)
+        has_multi_opts = multi_options && !multi_options.empty?
+        max_connects = (has_multi_opts && multi_options.key?(:max_connects)) ? multi_options[:max_connects] : 10
+        unless max_connects.is_a?(Integer) && max_connects > 0
+          raise ArgumentError, "max_connects must be a positive integer"
+        end
+
+        queue = urls.is_a?(Array) ? urls.dup : urls.to_a
+        free_slots = max_connects
+        m = Curl::Multi.new
+
+        fill_slots = proc do
+          while free_slots > 0 && !queue.empty?
+            url = queue.pop
+            free_slots -= 1
+            easy = Curl::Easy.new(url)
+            easy.on_complete do |curl|
+              free_slots += 1
+              blk.call(curl) if blk
+            end
+            m.add(easy)
+          end
+        end
+
+        begin
+          m.max_connects = max_connects
+          if has_multi_opts
+            multi_options.each do |k, v|
+              m.public_send("#{k}=", v) unless k == :max_connects
+            end
+          end
+
+          fill_slots.call
+          if queue.empty?
+            m.idle? ? true : m.perform
+          else
+            until queue.empty? && m.idle?
+              if queue.empty?
+                m.perform
+              else
+                m.perform(&fill_slots)
+              end
+              fill_slots.call
+            end
+          end
+        ensure
+          m.close
+        end
+      end
+      private :get_plain
 
       # call-seq:
       #
