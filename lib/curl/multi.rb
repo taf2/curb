@@ -346,6 +346,14 @@ module Curl
     end
 
     def __curb_safety_signature_for(easy)
+      if easy.is_a?(Curl::Easy)
+        state = Curl.__send__(:ractor_local_state)
+        active = !state[:safety_config].nil? || !easy.instance_variable_get(:@__curb_safety_override).nil?
+        s_gen = active ? (state[:safety_generation] || 0) : nil
+        o_gen = s_gen ? easy.__send__(:__curb_safety_override_generation) : 0
+        return [s_gen, o_gen, easy.__send__(:__curb_safety_policy_version)]
+      end
+
       safety_signature = if Curl.respond_to?(:safety_signature_for, true)
         Curl.__send__(:safety_signature_for, easy)
       end
@@ -356,6 +364,17 @@ module Curl
         easy.respond_to?(:allowed_hosts) ? easy.allowed_hosts : nil,
         easy.respond_to?(:allowed_cidrs) ? easy.allowed_cidrs : nil
       ]
+    end
+
+    def __curb_safety_signature_matches?(recorded, easy, state)
+      return false unless recorded.is_a?(Array) && recorded.length == 3 && easy.is_a?(Curl::Easy)
+
+      active = !state[:safety_config].nil? || !easy.instance_variable_get(:@__curb_safety_override).nil?
+      s_gen = active ? (state[:safety_generation] || 0) : nil
+      return false unless recorded[0] == s_gen
+
+      o_gen = s_gen ? easy.__send__(:__curb_safety_override_generation) : 0
+      recorded[1] == o_gen && recorded[2] == easy.__send__(:__curb_safety_policy_version)
     end
 
     # True when no per-easy safety state (override or native policy) is set.
@@ -432,7 +451,8 @@ module Curl
     end
 
     private :__idle_easy_references, :__curb_native_safety_signatures,
-            :__curb_safety_signature_for, :__record_native_safety_signature,
+            :__curb_safety_signature_for, :__curb_safety_signature_matches?,
+            :__record_native_safety_signature,
             :__curb_safety_unconstrained?,
             :__register_idle_easy_reference,
             :__unregister_idle_easy_reference, :__clear_idle_easy_references,
@@ -441,7 +461,8 @@ module Curl
     alias_method :_curb_native_perform, :perform
 
     def perform(&block)
-      safety_config_active = !Curl.__send__(:ractor_local_state)[:safety_config].nil?
+      state = Curl.__send__(:ractor_local_state)
+      safety_config_active = !state[:safety_config].nil?
       signatures = defined?(@__curb_native_safety_signatures) ? @__curb_native_safety_signatures : nil
 
       requests.each_value do |easy|
@@ -452,9 +473,12 @@ module Curl
                 __curb_safety_unconstrained?(easy)
 
         Curl.__send__(:apply_safety!, easy)
-        signature = __curb_safety_signature_for(easy)
         signatures ||= __curb_native_safety_signatures
-        if signatures[easy.object_id] != signature
+        recorded = signatures[easy.object_id]
+        next if __curb_safety_signature_matches?(recorded, easy, state)
+
+        signature = __curb_safety_signature_for(easy)
+        if recorded != signature
           easy.__send__(:__curb_native_setup!)
           signatures[easy.object_id] = signature
         end

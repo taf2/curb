@@ -32,8 +32,8 @@ module Curl
     DEFAULT_TIMEOUT = 60
     DEFAULT_MAX_REDIRECTS = 20
 
-    attr_reader :max_body_bytes, :network_policy, :timeout, :max_redirects
-    attr_accessor :allow_proxies, :allow_resolve, :allow_connect_to, :allow_doh, :allow_unix_socket
+    attr_reader :max_body_bytes, :network_policy, :timeout, :max_redirects,
+                :allow_proxies, :allow_resolve, :allow_connect_to, :allow_doh, :allow_unix_socket
 
     def self.normalize_max_body_bytes(bytes)
       return nil if bytes.nil?
@@ -87,6 +87,8 @@ module Curl
 
     def protocols=(protocols)
       @protocols = normalize_protocols(protocols)
+      notify_active_config_changed!
+      @protocols
     end
 
     def redirect_protocols
@@ -95,6 +97,8 @@ module Curl
 
     def redirect_protocols=(protocols)
       @redirect_protocols = protocols.nil? ? nil : normalize_protocols(protocols)
+      notify_active_config_changed!
+      @redirect_protocols
     end
 
     def allowed_hosts
@@ -141,37 +145,86 @@ module Curl
 
     def max_body_bytes=(bytes)
       @max_body_bytes = self.class.normalize_max_body_bytes(bytes)
+      notify_active_config_changed!
+      @max_body_bytes
     end
 
     # Seconds; applied to handles with no timeout of their own. nil disables.
     def timeout=(seconds)
       @timeout = self.class.normalize_timeout(seconds)
+      notify_active_config_changed!
+      @timeout
     end
 
     # Applied to handles whose max_redirects is unset or unlimited. nil disables.
     def max_redirects=(count)
       @max_redirects = self.class.normalize_max_redirects(count)
+      notify_active_config_changed!
+      @max_redirects
     end
 
     def network_policy=(policy)
       @network_policy = normalize_network_policy(policy)
+      notify_active_config_changed!
+      @network_policy
     end
 
     def allowed_hosts=(hosts)
       @allowed_hosts = normalize_allowed_hosts(hosts)
       @allowed_hosts_lookup = build_lookup_table(@allowed_hosts)
+      notify_active_config_changed!
+      @allowed_hosts
     end
 
     def allowed_proxy_hosts=(hosts)
       @allowed_proxy_hosts = normalize_allowed_hosts(hosts)
       @allowed_proxy_hosts_lookup = build_lookup_table(@allowed_proxy_hosts)
+      notify_active_config_changed!
+      @allowed_proxy_hosts
     end
 
     def allowed_cidrs=(cidrs)
       @allowed_cidrs = normalize_allowed_cidrs(cidrs)
+      notify_active_config_changed!
+      @allowed_cidrs
+    end
+
+    def allow_proxies=(val)
+      @allow_proxies = val
+      notify_active_config_changed!
+      val
+    end
+
+    def allow_resolve=(val)
+      @allow_resolve = val
+      notify_active_config_changed!
+      val
+    end
+
+    def allow_connect_to=(val)
+      @allow_connect_to = val
+      notify_active_config_changed!
+      val
+    end
+
+    def allow_doh=(val)
+      @allow_doh = val
+      notify_active_config_changed!
+      val
+    end
+
+    def allow_unix_socket=(val)
+      @allow_unix_socket = val
+      notify_active_config_changed!
+      val
     end
 
     private
+
+    def notify_active_config_changed!
+      state = Curl.__send__(:ractor_local_state)
+      Curl.__send__(:bump_safety_generation!) if state[:safety_config].equal?(self)
+    end
 
     def build_lookup_table(list)
       return nil unless list
@@ -278,9 +331,31 @@ module Curl
   end
 
   def self.apply_safety!(easy)
-    config = ractor_local_state[:safety_config]
+    state = ractor_local_state
+    config = state[:safety_config]
     override = safety_override_for(easy)
     return easy unless config || override
+
+    can_cache = !easy.frozen? && easy.is_a?(Curl::Easy)
+    if can_cache
+      s_gen = state[:safety_generation] || 0
+      o_gen = easy.__send__(:__curb_safety_override_generation)
+      m_seq = easy.__send__(:__curb_safety_mutation_seq)
+      if easy.instance_variable_defined?(:@__curb_applied_safety_gen) &&
+         easy.instance_variable_get(:@__curb_applied_safety_gen) == s_gen &&
+         easy.instance_variable_get(:@__curb_applied_override_gen) == o_gen &&
+         easy.instance_variable_get(:@__curb_applied_mutation_seq) == m_seq
+        cur_url = easy.url
+        cached_url = easy.instance_variable_get(:@__curb_applied_url)
+        if (cur_url.equal?(cached_url) && (cur_url.nil? || cur_url.frozen?)) || cur_url == cached_url
+          cur_proxy = easy.proxy_url
+          cached_proxy = easy.instance_variable_get(:@__curb_applied_proxy_url)
+          if (cur_proxy.equal?(cached_proxy) && (cur_proxy.nil? || cur_proxy.frozen?)) || cur_proxy == cached_proxy
+            return easy
+          end
+        end
+      end
+    end
 
     protocols = config&.__curb_protocols
     redirect_protocols = config && (config.__curb_redirect_protocols || protocols)
@@ -300,10 +375,10 @@ module Curl
 
     if config
       allowed_hosts = config.__curb_allowed_hosts
-      apply_allowed_hosts!(easy, allowed_hosts, config.__curb_allowed_hosts_lookup) if allowed_hosts
+      apply_allowed_hosts!(easy, allowed_hosts, config.__curb_allowed_hosts_lookup, true) if allowed_hosts
 
       allowed_cidrs = config.__curb_allowed_cidrs
-      apply_allowed_cidrs!(easy, config, allowed_cidrs) if allowed_cidrs
+      apply_allowed_cidrs!(easy, config, allowed_cidrs, true) if allowed_cidrs
     end
 
     network_policy = config&.network_policy
@@ -317,6 +392,21 @@ module Curl
     apply_max_body_bytes!(easy, override[:max_body_bytes]) if override && override.key?(:max_body_bytes)
     apply_default_timeout!(easy, override && override.key?(:timeout) ? override[:timeout] : config&.timeout)
     apply_default_max_redirects!(easy, override && override.key?(:max_redirects) ? override[:max_redirects] : config&.max_redirects)
+
+    if can_cache &&
+       (network_policy != :public ||
+        (easy.resolve.nil? && easy.connect_to.nil? && easy.doh_url.nil? &&
+         (!easy.respond_to?(:dns_servers) || easy.dns_servers.nil?) &&
+         (!easy.respond_to?(:unix_socket_path) || easy.unix_socket_path.nil?)))
+      cur_url = easy.url
+      cur_proxy = easy.proxy_url
+      easy.instance_variable_set(:@__curb_applied_safety_gen, s_gen)
+      easy.instance_variable_set(:@__curb_applied_override_gen, o_gen)
+      easy.instance_variable_set(:@__curb_applied_mutation_seq, easy.__send__(:__curb_safety_mutation_seq))
+      easy.instance_variable_set(:@__curb_applied_url, cur_url.is_a?(String) && !cur_url.frozen? ? cur_url.dup.freeze : cur_url)
+      easy.instance_variable_set(:@__curb_applied_proxy_url, cur_proxy.is_a?(String) && !cur_proxy.frozen? ? cur_proxy.dup.freeze : cur_proxy)
+    end
+
     easy
   end
 
@@ -399,7 +489,7 @@ module Curl
     end
   end
 
-  def self.apply_allowed_hosts!(easy, allowed_hosts, allowed_hosts_lookup = nil)
+  def self.apply_allowed_hosts!(easy, allowed_hosts, allowed_hosts_lookup = nil, pre_normalized = false)
     raw_url = easy.url
     if raw_url.is_a?(String) && SIMPLE_HTTP_HOST_RE.match?(raw_url)
       start = raw_url.getbyte(4) == 58 ? 7 : 8
@@ -429,15 +519,23 @@ module Curl
       raise NotImplementedError, "redirect-aware host allowlists require CURLOPT_PREREQFUNCTION support"
     end
 
-    easy.allowed_hosts = allowed_hosts if easy.respond_to?(:allowed_hosts=)
+    if pre_normalized && easy.respond_to?(:__curb_apply_normalized_allowed_hosts=, true)
+      easy.__send__(:__curb_apply_normalized_allowed_hosts=, allowed_hosts)
+    elsif easy.respond_to?(:allowed_hosts=)
+      easy.allowed_hosts = allowed_hosts
+    end
   end
 
-  def self.apply_allowed_cidrs!(easy, config, allowed_cidrs = config.__curb_allowed_cidrs)
+  def self.apply_allowed_cidrs!(easy, config, allowed_cidrs = config.__curb_allowed_cidrs, pre_normalized = false)
     unless config.network_policy == :public
       raise ArgumentError, "allowed_cidrs require network_policy = :public"
     end
 
-    easy.allowed_cidrs = allowed_cidrs if easy.respond_to?(:allowed_cidrs=)
+    if pre_normalized && easy.respond_to?(:__curb_apply_normalized_allowed_cidrs=, true)
+      easy.__send__(:__curb_apply_normalized_allowed_cidrs=, allowed_cidrs)
+    elsif easy.respond_to?(:allowed_cidrs=)
+      easy.allowed_cidrs = allowed_cidrs
+    end
   end
 
   def self.apply_allowed_proxy!(easy, allowed_proxy_hosts, allowed_proxy_hosts_lookup = nil)

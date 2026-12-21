@@ -320,7 +320,8 @@ static void curb_parse_cidr_rule(const char *cidr, curb_cidr_rule *rule) {
 static VALUE curb_normalize_cidr_list(VALUE cidrs) {
   VALUE list;
   VALUE normalized;
-  long i;
+  VALUE seen = Qnil;
+  long i, len;
 
   if (NIL_P(cidrs)) return Qnil;
 
@@ -329,17 +330,28 @@ static VALUE curb_normalize_cidr_list(VALUE cidrs) {
     list = rb_ary_new_from_args(1, cidrs);
   }
 
-  normalized = rb_ary_new_capa(RARRAY_LEN(list));
-  for (i = 0; i < RARRAY_LEN(list); i++) {
+  len = RARRAY_LEN(list);
+  normalized = rb_ary_new_capa(len);
+  if (len > 8) {
+    seen = rb_hash_new();
+  }
+  for (i = 0; i < len; i++) {
     VALUE item = rb_ary_entry(list, i);
     VALUE cidr = rb_obj_as_string(item);
     curb_cidr_rule unused_rule;
 
     curb_parse_cidr_rule(StringValueCStr(cidr), &unused_rule);
-    if (!curb_array_includes_string(normalized, cidr)) {
+    if (!NIL_P(seen)) {
+      if (NIL_P(rb_hash_aref(seen, cidr))) {
+        VALUE dup = rb_str_dup(cidr);
+        rb_hash_aset(seen, dup, Qtrue);
+        rb_ary_push(normalized, dup);
+      }
+    } else if (!curb_array_includes_string(normalized, cidr)) {
       rb_ary_push(normalized, rb_str_dup(cidr));
     }
   }
+  RB_GC_GUARD(seen);
 
   return normalized;
 }
@@ -482,7 +494,8 @@ static char *curb_try_normalize_host_value(const char *value) {
 static VALUE curb_normalize_host_list(VALUE hosts) {
   VALUE list;
   VALUE normalized;
-  long i;
+  VALUE seen = Qnil;
+  long i, len;
 
   if (NIL_P(hosts)) return Qnil;
 
@@ -491,19 +504,29 @@ static VALUE curb_normalize_host_list(VALUE hosts) {
     list = rb_ary_new_from_args(1, hosts);
   }
 
-  normalized = rb_ary_new_capa(RARRAY_LEN(list));
-  for (i = 0; i < RARRAY_LEN(list); i++) {
+  len = RARRAY_LEN(list);
+  normalized = rb_ary_new_capa(len);
+  if (len > 8) {
+    seen = rb_hash_new();
+  }
+  for (i = 0; i < len; i++) {
     VALUE item = rb_ary_entry(list, i);
     VALUE host_value = rb_obj_as_string(item);
     char *host = curb_normalize_host_value(StringValueCStr(host_value));
     RB_GC_GUARD(host_value);
     VALUE normalized_host = rb_str_new_cstr(host);
+    xfree(host);
 
-    if (!curb_array_includes_string(normalized, normalized_host)) {
+    if (!NIL_P(seen)) {
+      if (NIL_P(rb_hash_aref(seen, normalized_host))) {
+        rb_hash_aset(seen, normalized_host, Qtrue);
+        rb_ary_push(normalized, normalized_host);
+      }
+    } else if (!curb_array_includes_string(normalized, normalized_host)) {
       rb_ary_push(normalized, normalized_host);
     }
-    xfree(host);
   }
+  RB_GC_GUARD(seen);
 
   return normalized;
 }
@@ -2041,6 +2064,8 @@ static void ruby_curl_easy_zero(VALUE self, ruby_curl_easy *rbce) {
   rbce->native_active = 0;
   rbce->forbid_reuse = 0;
   rbce->callback_error = Qnil;
+  rbce->safety_mutation_seq++;
+  rbce->safety_policy_version++;
   rbce->max_body_bytes = 0;
   rbce->last_result = 0;
 }
@@ -2209,6 +2234,8 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   newrbce->network_allowed_hosts = NULL;
   newrbce->network_allowed_host_count = 0;
   newrbce->network_allowed_hosts_set = 0;
+  newrbce->safety_mutation_seq++;
+  newrbce->safety_policy_version++;
   newrbce->body_buf.data = NULL;
   newrbce->body_buf.len = 0;
   newrbce->body_buf.cap = 0;
@@ -2454,6 +2481,8 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
   }
 
   ruby_curl_easy_cleanup(self, rbce);
+  curb_clear_network_allowed_cidr_rules(rbce);
+  curb_clear_network_allowed_hosts(rbce);
   curb_native_buf_free(&rbce->body_buf);
   curb_native_buf_free(&rbce->header_buf);
   curl_easy_reset(rbce->curl);
@@ -3057,7 +3086,12 @@ static VALUE ruby_curl_easy_ftp_commands_get(VALUE self) {
  * bypassing DNS for matching hostname/port combinations.
  */
 static VALUE ruby_curl_easy_resolve_set(VALUE self, VALUE resolve) {
-  CURB_OBJECT_HSETTER(ruby_curl_easy, resolve);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  rb_hash_aset(ptr->opts, sym_resolve, resolve);
+  ptr->safety_mutation_seq++;
+  return resolve;
 }
 
 /*
@@ -3065,7 +3099,10 @@ static VALUE ruby_curl_easy_resolve_set(VALUE self, VALUE resolve) {
  *   easy.resolve                                => array or nil
  */
 static VALUE ruby_curl_easy_resolve_get(VALUE self) {
-  CURB_OBJECT_HGETTER(ruby_curl_easy, resolve);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  return rb_hash_aref(ptr->opts, sym_resolve);
 }
 
 /*
@@ -3076,7 +3113,12 @@ static VALUE ruby_curl_easy_resolve_get(VALUE self) {
  * alternate connection host/port pairs.
  */
 static VALUE ruby_curl_easy_connect_to_set(VALUE self, VALUE connect_to) {
-  CURB_OBJECT_HSETTER(ruby_curl_easy, connect_to);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  rb_hash_aset(ptr->opts, sym_connect_to, connect_to);
+  ptr->safety_mutation_seq++;
+  return connect_to;
 }
 
 /*
@@ -3084,7 +3126,10 @@ static VALUE ruby_curl_easy_connect_to_set(VALUE self, VALUE connect_to) {
  *   easy.connect_to                                => array or nil
  */
 static VALUE ruby_curl_easy_connect_to_get(VALUE self) {
-  CURB_OBJECT_HGETTER(ruby_curl_easy, connect_to);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  return rb_hash_aref(ptr->opts, sym_connect_to);
 }
 
 /*
@@ -3094,7 +3139,12 @@ static VALUE ruby_curl_easy_connect_to_get(VALUE self) {
  * Set the DNS-over-HTTPS URL to use for resolving hostnames.
  */
 static VALUE ruby_curl_easy_doh_url_set(VALUE self, VALUE doh_url) {
-  CURB_OBJECT_HSETTER(ruby_curl_easy, doh_url);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  rb_hash_aset(ptr->opts, sym_doh_url, doh_url);
+  ptr->safety_mutation_seq++;
+  return doh_url;
 }
 
 /*
@@ -3102,7 +3152,10 @@ static VALUE ruby_curl_easy_doh_url_set(VALUE self, VALUE doh_url) {
  *   easy.doh_url                                => string or nil
  */
 static VALUE ruby_curl_easy_doh_url_get(VALUE self) {
-  CURB_OBJECT_HGETTER(ruby_curl_easy, doh_url);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  return rb_hash_aref(ptr->opts, sym_doh_url);
 }
 
 #ifdef HAVE_CURLOPT_DNS_SERVERS
@@ -3111,24 +3164,37 @@ static VALUE ruby_curl_easy_doh_url_get(VALUE self) {
  *   easy.dns_servers                                => string or nil
  */
 static VALUE ruby_curl_easy_dns_servers_get(VALUE self) {
-  CURB_OBJECT_HGETTER(ruby_curl_easy, dns_servers);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  return rb_hash_aref(ptr->opts, sym_dns_servers);
 }
 #endif
 
 static VALUE ruby_curl_easy_allow_unix_socket_set(VALUE self, VALUE allow) {
   ruby_curl_easy *rbce;
+  char next;
 
   rbce = ruby_curl_easy_get_handle(self);
-  rbce->allow_unix_socket = RTEST(allow) ? 1 : 0;
+  next = RTEST(allow) ? 1 : 0;
+  if (rbce->allow_unix_socket != next) {
+    rbce->allow_unix_socket = next;
+    rbce->safety_mutation_seq++;
+  }
 
   return allow;
 }
 
 static VALUE ruby_curl_easy_allow_proxy_set(VALUE self, VALUE allow) {
   ruby_curl_easy *rbce;
+  char next;
 
   rbce = ruby_curl_easy_get_handle(self);
-  rbce->allow_proxy = RTEST(allow) ? 1 : 0;
+  next = RTEST(allow) ? 1 : 0;
+  if (rbce->allow_proxy != next) {
+    rbce->allow_proxy = next;
+    rbce->safety_mutation_seq++;
+  }
 
   return allow;
 }
@@ -3144,19 +3210,49 @@ static VALUE ruby_curl_easy_allow_proxy_set(VALUE self, VALUE allow) {
 static VALUE ruby_curl_easy_allowed_cidrs_set(VALUE self, VALUE cidrs) {
   ruby_curl_easy *rbce;
   VALUE normalized;
-  VALUE stored;
 
   rbce = ruby_curl_easy_get_handle(self);
   normalized = curb_normalize_cidr_list(cidrs);
-  stored = curb_dup_string_array(normalized);
-  rb_hash_aset(rbce->opts, rb_easy_hkey("allowed_cidrs"), stored);
+  rb_hash_aset(rbce->opts, sym_allowed_cidrs, normalized);
   if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC) {
     curb_prepare_network_allowed_cidr_rules(rbce);
   } else {
     curb_clear_network_allowed_cidr_rules(rbce);
   }
+  rbce->safety_mutation_seq++;
+  rbce->safety_policy_version++;
 
-  return curb_dup_string_array(stored);
+  return curb_dup_string_array(normalized);
+}
+
+/* Internal fast path for SafetyConfig's already-normalized frozen CIDR array. */
+static VALUE ruby_curl_easy_apply_normalized_allowed_cidrs_set(VALUE self, VALUE cidrs) {
+  ruby_curl_easy *rbce;
+  VALUE existing;
+
+  rbce = ruby_curl_easy_get_handle(self);
+  existing = rb_hash_aref(rbce->opts, sym_allowed_cidrs);
+  if (existing == cidrs && !NIL_P(cidrs)) {
+    if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC && !rbce->network_allowed_cidr_rules_set) {
+      curb_prepare_network_allowed_cidr_rules(rbce);
+    }
+    return cidrs;
+  }
+
+  if (NIL_P(cidrs) || !RB_TYPE_P(cidrs, T_ARRAY) || !OBJ_FROZEN(cidrs)) {
+    return ruby_curl_easy_allowed_cidrs_set(self, cidrs);
+  }
+
+  rb_hash_aset(rbce->opts, sym_allowed_cidrs, cidrs);
+  if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC) {
+    curb_prepare_network_allowed_cidr_rules(rbce);
+  } else {
+    curb_clear_network_allowed_cidr_rules(rbce);
+  }
+  rbce->safety_mutation_seq++;
+  rbce->safety_policy_version++;
+
+  return cidrs;
 }
 
 /*
@@ -3184,15 +3280,53 @@ static VALUE ruby_curl_easy_allowed_cidrs_get(VALUE self) {
 static VALUE ruby_curl_easy_allowed_hosts_set(VALUE self, VALUE hosts) {
   ruby_curl_easy *rbce;
   VALUE normalized;
-  VALUE stored;
 
   rbce = ruby_curl_easy_get_handle(self);
   normalized = curb_normalize_host_list(hosts);
-  stored = curb_dup_string_array(normalized);
-  rb_hash_aset(rbce->opts, rb_easy_hkey("allowed_hosts"), stored);
+  rb_hash_aset(rbce->opts, sym_allowed_hosts, normalized);
   curb_prepare_network_allowed_hosts(rbce);
+  rbce->safety_mutation_seq++;
+  rbce->safety_policy_version++;
 
-  return curb_dup_string_array(stored);
+  return curb_dup_string_array(normalized);
+}
+
+/* Internal fast path for SafetyConfig's already-normalized frozen host array. */
+static VALUE ruby_curl_easy_apply_normalized_allowed_hosts_set(VALUE self, VALUE hosts) {
+  ruby_curl_easy *rbce;
+  VALUE existing;
+
+  rbce = ruby_curl_easy_get_handle(self);
+  existing = rb_hash_aref(rbce->opts, sym_allowed_hosts);
+  if (existing == hosts && !NIL_P(hosts)) {
+    if (!rbce->network_allowed_hosts_set) {
+      curb_prepare_network_allowed_hosts(rbce);
+    }
+    return hosts;
+  }
+
+  if (NIL_P(hosts) || !RB_TYPE_P(hosts, T_ARRAY) || !OBJ_FROZEN(hosts)) {
+    return ruby_curl_easy_allowed_hosts_set(self, hosts);
+  }
+
+  rb_hash_aset(rbce->opts, sym_allowed_hosts, hosts);
+  curb_prepare_network_allowed_hosts(rbce);
+  rbce->safety_mutation_seq++;
+  rbce->safety_policy_version++;
+
+  return hosts;
+}
+
+static VALUE ruby_curl_easy_safety_mutation_seq_get(VALUE self) {
+  ruby_curl_easy *rbce;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
+  return ULONG2NUM(rbce->safety_mutation_seq);
+}
+
+static VALUE ruby_curl_easy_safety_policy_version_get(VALUE self) {
+  ruby_curl_easy *rbce;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
+  return ULONG2NUM(rbce->safety_policy_version);
 }
 
 /*
@@ -3450,6 +3584,7 @@ static VALUE ruby_curl_easy_max_redirects_set(VALUE self, VALUE max_redirs) {
     rbce->max_redirs = NUM2LONG(max_redirs);
     rbce->max_redirs_set = 1;
   }
+  rbce->safety_mutation_seq++;
   return max_redirs;
 }
 
@@ -3490,6 +3625,7 @@ static VALUE ruby_curl_easy_timeout_set(VALUE self, VALUE timeout_s) {
   } else {
     rbce->timeout_ms = (unsigned long)(NUM2DBL(timeout_s) * 1000);
   }
+  rbce->safety_mutation_seq++;
 
   return DBL2NUM(rbce->timeout_ms / 1000.0);
 }
@@ -3531,6 +3667,7 @@ static VALUE ruby_curl_easy_timeout_ms_set(VALUE self, VALUE timeout_ms) {
   } else {
     rbce->timeout_ms = NUM2ULONG(timeout_ms);
   }
+  rbce->safety_mutation_seq++;
 
   return ULONG2NUM(rbce->timeout_ms);
 }
@@ -3872,7 +4009,12 @@ static VALUE ruby_curl_easy_ftp_filemethod_get(VALUE self) {
  * Configure whether this Curl instance will use proxy tunneling.
  */
 static VALUE ruby_curl_easy_proxy_tunnel_set(VALUE self, VALUE proxy_tunnel) {
-  CURB_BOOLEAN_SETTER(ruby_curl_easy, proxy_tunnel);
+  ruby_curl_easy *ptr;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  ptr->proxy_tunnel = (proxy_tunnel == Qnil || proxy_tunnel == Qfalse) ? 0 : 1;
+  ptr->safety_mutation_seq++;
+  return proxy_tunnel;
 }
 
 /*
@@ -4278,7 +4420,12 @@ static VALUE ruby_curl_easy_network_policy_set(VALUE self, VALUE network_policy)
   rbce = ruby_curl_easy_get_handle(self);
 
   if (NIL_P(network_policy)) {
-    rbce->network_policy = CURB_NETWORK_POLICY_NONE;
+    if (rbce->network_policy != CURB_NETWORK_POLICY_NONE) {
+      rbce->network_policy = CURB_NETWORK_POLICY_NONE;
+      curb_clear_network_allowed_cidr_rules(rbce);
+      rbce->safety_mutation_seq++;
+      rbce->safety_policy_version++;
+    }
     return ID2SYM(idNetworkPolicyNone);
   }
 
@@ -4289,15 +4436,24 @@ static VALUE ruby_curl_easy_network_policy_set(VALUE self, VALUE network_policy)
   network_policy_id = rb_to_id(network_policy);
 
   if (network_policy_id == idNetworkPolicyNone) {
-    rbce->network_policy = CURB_NETWORK_POLICY_NONE;
-    rbce->allow_proxy = 0;
+    if (rbce->network_policy != CURB_NETWORK_POLICY_NONE || rbce->allow_proxy != 0) {
+      rbce->network_policy = CURB_NETWORK_POLICY_NONE;
+      rbce->allow_proxy = 0;
+      curb_clear_network_allowed_cidr_rules(rbce);
+      rbce->safety_mutation_seq++;
+      rbce->safety_policy_version++;
+    }
     return network_policy;
   } else if (network_policy_id == idNetworkPolicyPublic) {
 #ifndef CURB_HAVE_OPENSOCKET_NETWORK_POLICY
     rb_raise(rb_eNotImpError, "network_policy=:public requires CURLOPT_OPENSOCKETFUNCTION support");
 #else
-    rbce->network_policy = CURB_NETWORK_POLICY_PUBLIC;
-    rbce->allow_proxy = 0;
+    if (rbce->network_policy != CURB_NETWORK_POLICY_PUBLIC || rbce->allow_proxy != 0) {
+      rbce->network_policy = CURB_NETWORK_POLICY_PUBLIC;
+      rbce->allow_proxy = 0;
+      rbce->safety_mutation_seq++;
+      rbce->safety_policy_version++;
+    }
     return network_policy;
 #endif
   }
@@ -4786,7 +4942,9 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   }
 #ifdef CURB_HAVE_PREREQ_HOST_POLICY
   if (!NIL_P(allowed_hosts)) {
-    curb_prepare_network_allowed_hosts(rbce);
+    if (!rbce->network_allowed_hosts_set) {
+      curb_prepare_network_allowed_hosts(rbce);
+    }
     curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, curb_host_allowlist_prereq);
     curl_easy_setopt(curl, CURLOPT_PREREQDATA, rbce);
   } else {
@@ -4800,7 +4958,9 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 
 #ifdef CURB_HAVE_OPENSOCKET_NETWORK_POLICY
   if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC) {
-    curb_prepare_network_allowed_cidr_rules(rbce);
+    if (!rbce->network_allowed_cidr_rules_set && !NIL_P(rb_hash_aref(rbce->opts, sym_allowed_cidrs))) {
+      curb_prepare_network_allowed_cidr_rules(rbce);
+    }
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, curb_public_network_opensocket);
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, rbce);
 #ifdef HAVE_CURLOPT_FRESH_CONNECT
@@ -5401,9 +5561,6 @@ VALUE ruby_curl_easy_cleanup( VALUE self, ruby_curl_easy *rbce ) {
     ruby_curl_easy_clear_connect_to_list(rbce);
   }
 
-  curb_clear_network_allowed_cidr_rules(rbce);
-  curb_clear_network_allowed_hosts(rbce);
-
   /* clean up a PUT request's curl options. */
   if (!rb_easy_nil("upload")) {
     rb_easy_del("upload"); // set the upload object to Qnil to let the GC clean up
@@ -5892,6 +6049,7 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
 
   if (NIL_P(val)) {
     rbce->max_body_bytes = 0;
+    rbce->safety_mutation_seq++;
     return Qnil;
   }
 
@@ -5901,6 +6059,7 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
   }
 
   rbce->max_body_bytes = (curl_off_t)limit;
+  rbce->safety_mutation_seq++;
   return limit == 0 ? val : LL2NUM(limit);
 }
 
@@ -6725,15 +6884,17 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     CURB_BOOLEAN_SETTER(ruby_curl_easy, verbose);
     } break;
   case CURLOPT_FOLLOWLOCATION: {
-    VALUE follow_location = val;
-    CURB_BOOLEAN_SETTER(ruby_curl_easy, follow_location);
+    rbce->follow_location = (val == Qnil || val == Qfalse) ? 0 : 1;
+    rbce->safety_mutation_seq++;
+    return val;
     } break;
   /* TODO: CALLBACK OPTIONS */
   /* TODO: ERROR OPTIONS */
   /* NETWORK OPTIONS */
   case CURLOPT_URL: {
-    VALUE url = val;
-    CURB_OBJECT_HSETTER(ruby_curl_easy, url);
+    rb_hash_aset(rbce->opts, sym_url, val);
+    rbce->safety_mutation_seq++;
+    return val;
     } break;
   case CURLOPT_CUSTOMREQUEST:
     if (!NIL_P(val)) curb_check_header_line(StringValue(val), "custom request method");
@@ -6745,8 +6906,9 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     curl_easy_setopt(rbce->curl, CURLOPT_HTTP_VERSION, http_version);
     } break;
   case CURLOPT_PROXY: {
-    VALUE proxy_url = val;
-    CURB_OBJECT_HSETTER(ruby_curl_easy, proxy_url);
+    rb_hash_aset(rbce->opts, sym_proxy_url, val);
+    rbce->safety_mutation_seq++;
+    return val;
     } break;
   case CURLOPT_INTERFACE: {
     VALUE interface_hm = val;
@@ -6784,8 +6946,9 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     } break;
 #ifdef HAVE_CURLOPT_NOPROXY
   case CURLOPT_NOPROXY: {
-    VALUE noproxy = val;
-    CURB_OBJECT_HSETTER(ruby_curl_easy, noproxy);
+    rb_hash_aset(rbce->opts, sym_noproxy, val);
+    rbce->safety_mutation_seq++;
+    return val;
     } break;
 #endif
   case CURLOPT_COOKIE: {
@@ -6809,8 +6972,9 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
 #endif
 #ifdef HAVE_CURLOPT_DOH_URL
   case CURLOPT_DOH_URL: {
-    rb_hash_aset(rbce->opts, rb_easy_hkey("doh_url"), val);
+    rb_hash_aset(rbce->opts, sym_doh_url, val);
     curl_easy_setopt(rbce->curl, CURLOPT_DOH_URL, NIL_P(val) ? NULL : StringValueCStr(val));
+    rbce->safety_mutation_seq++;
     } break;
 #endif
   case CURLOPT_TCP_NODELAY: {
@@ -6937,12 +7101,14 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
   case CURLOPT_UNIX_SOCKET_PATH: {
     rb_hash_aset(rbce->opts, rb_easy_hkey("unix_socket_path"), val);
     curl_easy_setopt(rbce->curl, CURLOPT_UNIX_SOCKET_PATH, NIL_P(val) ? NULL : StringValueCStr(val));
+    rbce->safety_mutation_seq++;
     } break;
 #endif
 #ifdef HAVE_CURLOPT_DNS_SERVERS
   case CURLOPT_DNS_SERVERS: {
-    rb_hash_aset(rbce->opts, rb_easy_hkey("dns_servers"), val);
+    rb_hash_aset(rbce->opts, sym_dns_servers, val);
     curl_easy_setopt(rbce->curl, CURLOPT_DNS_SERVERS, NIL_P(val) ? NULL : StringValueCStr(val));
+    rbce->safety_mutation_seq++;
     } break;
 #endif
 #ifdef HAVE_CURLOPT_MAX_SEND_SPEED_LARGE
@@ -7009,6 +7175,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
       raise_curl_easy_error_exception(ecode);
     }
     if (option == CURLOPT_PROTOCOLS) rbce->protocols_set = 1;
+    rbce->safety_mutation_seq++;
     } break;
 #ifdef HAVE_CURLOPT_PROTOCOLS_STR
   case CURLOPT_PROTOCOLS_STR: {
@@ -7018,6 +7185,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
       raise_curl_easy_error_exception(ecode);
     }
     rbce->protocols_set = !NIL_P(val);
+    rbce->safety_mutation_seq++;
     } break;
 #endif
 #ifdef HAVE_CURLOPT_REDIR_PROTOCOLS_STR
@@ -7027,6 +7195,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     if (ecode != CURLE_OK) {
       raise_curl_easy_error_exception(ecode);
     }
+    rbce->safety_mutation_seq++;
     } break;
 #endif
 #ifdef HAVE_CURLOPT_SSL_SESSIONID_CACHE
@@ -7101,8 +7270,9 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     }
     /* Save the list pointer in the ruby_curl_easy structure for cleanup later */
     rbce->curl_resolve = list;
-    rb_hash_aset(rbce->opts, rb_easy_hkey("resolve"), val);
+    rb_hash_aset(rbce->opts, sym_resolve, val);
     curl_easy_setopt(rbce->curl, CURLOPT_RESOLVE, list);
+    rbce->safety_mutation_seq++;
   } break;
 #endif
 #ifdef HAVE_CURLOPT_CONNECT_TO
@@ -7129,8 +7299,9 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
       }
     }
     rbce->curl_connect_to = list;
-    rb_hash_aset(rbce->opts, rb_easy_hkey("connect_to"), val);
+    rb_hash_aset(rbce->opts, sym_connect_to, val);
     curl_easy_setopt(rbce->curl, CURLOPT_CONNECT_TO, list);
+    rbce->safety_mutation_seq++;
   } break;
 #endif
   default:
@@ -7432,6 +7603,10 @@ void init_curb_easy() {
   rb_define_method(cCurlEasy, "allowed_cidrs", ruby_curl_easy_allowed_cidrs_get, 0);
   rb_define_method(cCurlEasy, "allowed_hosts=", ruby_curl_easy_allowed_hosts_set, 1);
   rb_define_method(cCurlEasy, "allowed_hosts", ruby_curl_easy_allowed_hosts_get, 0);
+  rb_define_private_method(cCurlEasy, "__curb_apply_normalized_allowed_cidrs=", ruby_curl_easy_apply_normalized_allowed_cidrs_set, 1);
+  rb_define_private_method(cCurlEasy, "__curb_apply_normalized_allowed_hosts=", ruby_curl_easy_apply_normalized_allowed_hosts_set, 1);
+  rb_define_private_method(cCurlEasy, "__curb_safety_mutation_seq", ruby_curl_easy_safety_mutation_seq_get, 0);
+  rb_define_private_method(cCurlEasy, "__curb_safety_policy_version", ruby_curl_easy_safety_policy_version_get, 0);
 
   rb_define_method(cCurlEasy, "local_port=", ruby_curl_easy_local_port_set, 1);
   rb_define_method(cCurlEasy, "local_port", ruby_curl_easy_local_port_get, 0);

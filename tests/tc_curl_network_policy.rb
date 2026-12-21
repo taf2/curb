@@ -1252,6 +1252,63 @@ class TestCurbCurlNetworkPolicy < Test::Unit::TestCase
     multi.close if defined?(multi) && multi
   end
 
+  def test_safety_cache_invalidates_on_in_place_url_and_config_mutations
+    cfg_ref = nil
+    Curl.safe! do |config|
+      cfg_ref = config
+      config.network_policy = :none
+      config.allowed_hosts = ['127.0.0.1']
+    end
+
+    mutable_url = TestServlet.url.dup
+    easy = Curl::Easy.new(mutable_url)
+    easy.perform
+    assert_equal 200, easy.response_code
+
+    # Mutating the URL string in place without calling easy.url= must still be caught.
+    mutable_url.replace('http://evil.example.invalid/path')
+    assert_raise(Curl::Err::UnsafeDestinationError) { easy.perform }
+
+    # Restoring URL succeeds again, then mutating the live SafetyConfig in place must invalidate.
+    mutable_url.replace(TestServlet.url)
+    easy.perform
+    assert_equal 200, easy.response_code
+
+    cfg_ref.allowed_hosts = ['only-other.example.com']
+    assert_raise(Curl::Err::UnsafeDestinationError) { easy.perform }
+  ensure
+    easy.close if defined?(easy) && easy
+  end
+
+  def test_safety_cache_does_not_bypass_mutable_empty_resolve_override
+    Curl.safe! do |config|
+      config.network_policy = :public
+    end
+
+    resolve_list = []
+    easy = Curl::Easy.new('http://93.184.216.34/')
+    easy.resolve = resolve_list
+    Curl.__send__(:apply_safety!, easy)
+
+    resolve_list << '93.184.216.34:80:127.0.0.1'
+    assert_raise(Curl::Err::UnsafeDestinationError) { Curl.__send__(:apply_safety!, easy) }
+  ensure
+    easy.close if defined?(easy) && easy
+  end
+
+  def test_large_allowlist_deduplication_preserves_order
+    hosts = (1..25).map { |i| "Host#{i}.Example.COM" } + (1..25).map { |i| "host#{i}.example.com." }
+    easy = Curl::Easy.new
+    easy.allowed_hosts = hosts
+    assert_equal (1..25).map { |i| "host#{i}.example.com" }, easy.allowed_hosts
+
+    cidrs = (1..20).map { |i| "198.51.100.#{i}/32" } + (1..20).map { |i| "198.51.100.#{i}/32" }
+    easy.allowed_cidrs = cidrs
+    assert_equal (1..20).map { |i| "198.51.100.#{i}/32" }, easy.allowed_cidrs
+  ensure
+    easy.close if defined?(easy) && easy
+  end
+
   private
 
   def require_public_network_policy!(easy = Curl::Easy.new)

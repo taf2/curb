@@ -151,6 +151,9 @@ typedef struct {
 
   /* attachment_sequence of the multi at the time this easy was last added. */
   unsigned long multi_attachment_generation;
+  /* Monotonic counters for O(1) safe-mode cache and Multi signature validation. */
+  unsigned long safety_mutation_seq;
+  unsigned long safety_policy_version;
   curl_off_t downloaded_body_bytes;
   curl_off_t max_body_bytes;
   size_t network_allowed_cidr_rule_count;
