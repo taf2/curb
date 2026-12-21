@@ -2374,4 +2374,63 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     end
   end
 
+  def test_native_response_buffers_lazy_materialization_and_clone
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.perform
+
+    # Clone before body_str/header_str are materialized to verify native buffers copy cleanly.
+    cloned = easy.clone
+    assert_equal 'GET', cloned.body_str
+    assert_match(/HTTP\/1\./, cloned.header_str)
+
+    # Repeated reads return the same cached Ruby String instance and preserve mutations.
+    first_body = easy.body_str
+    first_header = easy.header_str
+    assert_equal 'GET', first_body
+    first_body << '!'
+    assert_same first_body, easy.body_str
+    assert_equal 'GET!', easy.body_str
+    assert_same first_header, easy.header_str
+
+    # Subsequent perform resets buffers cleanly.
+    easy.perform
+    assert_equal 'GET', easy.body_str
+  ensure
+    cloned.close if defined?(cloned) && cloned
+    easy.close if defined?(easy) && easy
+  end
+
+  def test_native_response_buffers_mid_transfer_read_in_progress_callback
+    easy = Curl::Easy.new(TestServlet.url)
+    snapshots = []
+    easy.on_progress do |_dltotal, _dlnow, _ultotal, _ulnow|
+      snapshots << easy.body_str
+      true
+    end
+
+    easy.perform
+
+    assert_equal 'GET', easy.body_str
+    assert snapshots.all? { |s| s.is_a?(String) }
+  ensure
+    easy.close if defined?(easy) && easy
+  end
+
+  def test_native_response_buffers_concurrent_threads_without_gvl
+    threads = 4.times.map do
+      Thread.new do
+        easy = Curl::Easy.new(TestServlet.url)
+        5.times do
+          easy.perform
+          assert_equal 200, easy.response_code
+          assert_equal 'GET', easy.body_str
+          assert_match(/HTTP\/1\./, easy.header_str)
+        end
+        easy.multi.close if easy.multi
+        easy.close
+      end
+    end
+    threads.each(&:join)
+  end
+
 end

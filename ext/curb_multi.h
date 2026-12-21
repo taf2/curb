@@ -15,6 +15,7 @@ struct st_table;
 typedef struct {
   int active;
   int running;
+  int ruby_io_callbacks; /* Attached easies with any Ruby I/O callback armed. */
   char closed;
   char perform_active;
   VALUE perform_thread; /* Owner while a drive loop may release the GVL. */
@@ -39,6 +40,7 @@ void rb_curl_multi_check_easy_thread(void *rbce_ptr);
 void rb_curl_multi_remove_request_reference(VALUE self, VALUE easy);
 void rb_curl_multi_forget_easy(ruby_curl_multi *rbcm, void *rbce_ptr);
 CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr);
+void rb_curl_multi_sync_easy_callbacks(ruby_curl_multi *rbcm, void *rbce_ptr);
 
 
 #endif

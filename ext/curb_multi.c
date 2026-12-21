@@ -214,8 +214,6 @@ static VALUE sym_success_proc;
 static VALUE sym_failure_proc;
 static VALUE sym_redirect_proc;
 static VALUE sym_missing_proc;
-static VALUE sym_body_data;
-static VALUE sym_header_data;
 static VALUE sym_stderr_io;
 static VALUE sym_autoclose;
 static VALUE str_mode_r;
@@ -262,7 +260,7 @@ static int curb_multi_autoclose_enabled(void) {
 static void rb_curl_mutli_handle_complete(VALUE self, CURL *easy_handle, int result);
 static void rb_curl_multi_remove(ruby_curl_multi *rbcm, VALUE easy);
 static void rb_curl_multi_read_info(VALUE self, CURLM *mptr);
-static void rb_curl_multi_run(VALUE self, CURLM *multi_handle, int *still_running);
+static void rb_curl_multi_run(VALUE self, ruby_curl_multi *rbcm, int *still_running);
 
 static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg);
 static void rb_curl_multi_detach_all(ruby_curl_multi *rbcm);
@@ -449,9 +447,26 @@ static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg) {
   if (rbce->attached_multi == rbcm) {
     rbce->attached_multi = NULL;
   }
+  rbce->multi_counted_ruby_io_callbacks = 0;
   rbce->multi = Qnil;
 
   return ST_CONTINUE;
+}
+
+void rb_curl_multi_sync_easy_callbacks(ruby_curl_multi *rbcm, void *rbce_ptr) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)rbce_ptr;
+  if (!rbcm || !rbce || rbce->attached_multi != rbcm) {
+    return;
+  }
+  if (rbce->has_ruby_io_callbacks && !rbce->multi_counted_ruby_io_callbacks) {
+    rbcm->ruby_io_callbacks++;
+    rbce->multi_counted_ruby_io_callbacks = 1;
+  } else if (!rbce->has_ruby_io_callbacks && rbce->multi_counted_ruby_io_callbacks) {
+    if (rbcm->ruby_io_callbacks > 0) {
+      rbcm->ruby_io_callbacks--;
+    }
+    rbce->multi_counted_ruby_io_callbacks = 0;
+  }
 }
 
 void rb_curl_multi_forget_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
@@ -459,6 +474,13 @@ void rb_curl_multi_forget_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
 
   if (!rbcm || !rbce) {
     return;
+  }
+
+  if (rbce->multi_counted_ruby_io_callbacks) {
+    if (rbcm->ruby_io_callbacks > 0) {
+      rbcm->ruby_io_callbacks--;
+    }
+    rbce->multi_counted_ruby_io_callbacks = 0;
   }
 
   if (rbce->attached_multi == rbcm) {
@@ -480,6 +502,7 @@ CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
   if (!rbcm || !rbce || !rbcm->attached) {
     if (rbce && rbce->attached_multi == rbcm) {
       rbce->attached_multi = NULL;
+      rbce->multi_counted_ruby_io_callbacks = 0;
     }
     return CURLM_OK;
   }
@@ -488,6 +511,7 @@ CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
   if (!st_lookup(rbcm->attached, key, NULL)) {
     if (rbce->attached_multi == rbcm) {
       rbce->attached_multi = NULL;
+      rbce->multi_counted_ruby_io_callbacks = 0;
     }
     return CURLM_OK;
   }
@@ -500,6 +524,12 @@ CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
   }
 
   st_delete(rbcm->attached, &key, NULL);
+  if (rbce->multi_counted_ruby_io_callbacks) {
+    if (rbcm->ruby_io_callbacks > 0) {
+      rbcm->ruby_io_callbacks--;
+    }
+    rbce->multi_counted_ruby_io_callbacks = 0;
+  }
   if (rbce->attached_multi == rbcm) {
     rbce->attached_multi = NULL;
   }
@@ -528,6 +558,7 @@ static void rb_curl_multi_detach_all(ruby_curl_multi *rbcm) {
 
   rbcm->active = 0;
   rbcm->running = 0;
+  rbcm->ruby_io_callbacks = 0;
 }
 
 static int rb_curl_multi_has_easy(ruby_curl_multi *rbcm, ruby_curl_easy *rbce) {
@@ -667,6 +698,7 @@ static void ruby_curl_multi_init(ruby_curl_multi *rbcm) {
   rbcm->attached = new_attached;
   rbcm->active = 0;
   rbcm->running = 0;
+  rbcm->ruby_io_callbacks = 0;
   rbcm->closed = 0;
   rbcm->perform_active = 0;
   rbcm->perform_thread = Qnil;
@@ -941,6 +973,7 @@ VALUE ruby_curl_multi_add(VALUE self, VALUE easy) {
   st_insert(rbcm->attached, (st_data_t)rbce, (st_data_t)easy);
   CURB_OBJ_WRITTEN(self, Qundef, easy);
   rbce->attached_multi = rbcm;
+  rb_curl_multi_sync_easy_callbacks(rbcm, rbce);
   rbcm->active++;
 
   /* Increase the running count, so that the perform loop keeps running.
@@ -1024,19 +1057,10 @@ static VALUE call_status_handler2(VALUE argp) {
   return rb_funcall(args->proc, idCall, 2, args->arg1, args->arg2);
 }
 
-/* The default body/header buffers grow geometrically, leaving up to half
- * their capacity unused. Once the transfer is complete, give that back so a
- * retained body_str/header_str is exact-fit. rb_str_resize only reallocates
- * when the excess is significant. */
-static void trim_default_buffers(ruby_curl_easy *rbce) {
-  VALUE body = rb_hash_aref(rbce->opts, sym_body_data);
-  VALUE header = rb_hash_aref(rbce->opts, sym_header_data);
-  if (RB_TYPE_P(body, T_STRING) && !OBJ_FROZEN(body)) {
-    rb_str_resize(body, RSTRING_LEN(body));
-  }
-  if (RB_TYPE_P(header, T_STRING) && !OBJ_FROZEN(header)) {
-    rb_str_resize(header, RSTRING_LEN(header));
-  }
+/* Finalize native C response buffers (materialize any OOM/limit error,
+ * trim excess capacity on unknown-length responses). */
+static void finalize_default_buffers(ruby_curl_easy *rbce) {
+  rb_curl_easy_finalize_native_buffers(rbce);
 }
 
 static void flush_stderr_if_any(ruby_curl_easy *rbce) {
@@ -1349,7 +1373,7 @@ static void rb_curl_mutli_handle_complete(VALUE self, CURL *easy_handle, int res
 
   /* Flush caller stderr_io and native stderr_file once after removal. */
   flush_stderr_if_any(rbce);
-  trim_default_buffers(rbce);
+  finalize_default_buffers(rbce);
 
   struct multi_complete_callback_args args = {
     self,
@@ -1415,17 +1439,42 @@ static void rb_curl_multi_read_info(VALUE self, CURLM *multi_handle) {
   raise_multi_deferred_exception_if_idle(self);
 }
 
+#ifdef HAVE_RB_THREAD_CALL_WITHOUT_GVL
+struct multi_perform_gvl_args {
+  CURLM *handle;
+  int *still_running;
+  CURLMcode mcode;
+};
+
+static void *curb_multi_perform_without_gvl(void *p) {
+  struct multi_perform_gvl_args *args = (struct multi_perform_gvl_args *)p;
+  args->mcode = curl_multi_perform(args->handle, args->still_running);
+  return NULL;
+}
+#endif
+
 /* called within ruby_curl_multi_perform */
-static void rb_curl_multi_run(VALUE self, CURLM *multi_handle, int *still_running) {
+static void rb_curl_multi_run(VALUE self, ruby_curl_multi *rbcm, int *still_running) {
   CURLMcode mcode;
 
   /*
    * Perform all pending actions on every easy handle attached to this multi
-   * handle. libcurl stopped returning CURLM_CALL_MULTI_PERFORM here in 7.20
-   * (curb supports 7.58+); should it appear, treat it as success: the drive
-   * loop calls curl_multi_perform again on its next pass.
+   * handle. When no attached easy has Ruby I/O callbacks armed, all active
+   * libcurl callbacks (native C default body/header buffers, opensocket,
+   * prereq) are pure C and never touch the Ruby VM, so we can release the GVL
+   * for TLS handshakes, crypto, HTTP/2 framing, decompression, and socket I/O.
    */
-  mcode = curl_multi_perform(multi_handle, still_running);
+#ifdef HAVE_RB_THREAD_CALL_WITHOUT_GVL
+  if (rbcm->ruby_io_callbacks == 0) {
+    struct multi_perform_gvl_args args = { rbcm->handle, still_running, CURLM_OK };
+    rb_thread_call_without_gvl(curb_multi_perform_without_gvl, &args, RUBY_UBF_IO, NULL);
+    mcode = args.mcode;
+  } else {
+    mcode = curl_multi_perform(rbcm->handle, still_running);
+  }
+#else
+  mcode = curl_multi_perform(rbcm->handle, still_running);
+#endif
 
   if (mcode != CURLM_OK && mcode != CURLM_CALL_MULTI_PERFORM) {
     raise_curl_multi_error_exception(mcode);
@@ -2584,7 +2633,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
   timeout_milliseconds = default_timeout_ms;
 
   // Run curl_multi_perform for the first time to get the ball rolling
-  rb_curl_multi_run( self, rbcm->handle, &(rbcm->running) );
+  rb_curl_multi_run( self, rbcm, &(rbcm->running) );
 
   // Check the easy handles for new messages one more time before yielding
   // control to passed ruby block.
@@ -2612,7 +2661,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
 #endif
 
       if (timeout_milliseconds == 0) { /* no delay */
-        rb_curl_multi_run( self, rbcm->handle, &(rbcm->running) );
+        rb_curl_multi_run( self, rbcm, &(rbcm->running) );
         rb_curl_multi_read_info( self, rbcm->handle );
         rb_curl_multi_yield_if_given(self, block);
         /* Yield the fiber so repeated immediate curl timeouts cannot starve
@@ -2646,7 +2695,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
         if (poll_args.code != CURLM_OK) {
           raise_curl_multi_error_exception(poll_args.code);
         }
-        rb_curl_multi_run(self, rbcm->handle, &(rbcm->running));
+        rb_curl_multi_run(self, rbcm, &(rbcm->running));
         rb_curl_multi_read_info(self, rbcm->handle);
         rb_curl_multi_yield_if_given(self, block);
       }
@@ -2678,7 +2727,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
           curb_multi_scheduler_sleep(&tv_100ms);
         }
         /* Process pending transfers after waiting */
-        rb_curl_multi_run(self, rbcm->handle, &(rbcm->running));
+        rb_curl_multi_run(self, rbcm, &(rbcm->running));
         rb_curl_multi_read_info(self, rbcm->handle);
         rb_curl_multi_yield_if_given(self, block);
       }
@@ -2702,7 +2751,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
       if (maxfd == -1) {
         /* libcurl recommends sleeping for 100ms */
         curb_multi_scheduler_sleep(&tv_100ms);
-        rb_curl_multi_run( self, rbcm->handle, &(rbcm->running) );
+        rb_curl_multi_run( self, rbcm, &(rbcm->running) );
         rb_curl_multi_read_info( self, rbcm->handle );
         rb_curl_multi_yield_if_given(self, block);
         continue;
@@ -2775,7 +2824,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
         }
       case 0: /* timeout */
       default: /* action */
-        rb_curl_multi_run( self, rbcm->handle, &(rbcm->running) );
+        rb_curl_multi_run( self, rbcm, &(rbcm->running) );
         rb_curl_multi_read_info( self, rbcm->handle );
         rb_curl_multi_yield_if_given(self, block);
         break;
@@ -3001,8 +3050,6 @@ void init_curb_multi() {
   sym_failure_proc = ID2SYM(rb_intern("failure_proc"));
   sym_redirect_proc = ID2SYM(rb_intern("redirect_proc"));
   sym_missing_proc = ID2SYM(rb_intern("missing_proc"));
-  sym_body_data = ID2SYM(rb_intern("body_data"));
-  sym_header_data = ID2SYM(rb_intern("header_data"));
   sym_stderr_io = ID2SYM(rb_intern("stderr_io"));
   sym_autoclose = ID2SYM(rb_intern("autoclose"));
 

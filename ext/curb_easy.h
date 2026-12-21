@@ -23,6 +23,12 @@ typedef struct {
   unsigned char address[16];
 } curb_cidr_rule;
 
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+} curb_native_buf;
+
 #ifdef CURL_VERSION_SSL
 #if LIBCURL_VERSION_NUM >= 0x070b00
 #  if LIBCURL_VERSION_NUM <= 0x071004
@@ -111,8 +117,21 @@ typedef struct {
   char setup_active;
   char network_allowed_hosts_set;
   char network_allowed_cidr_rules_set;
+  char body_buf_active;
+  char header_buf_active;
+  char body_materialized;
+  char header_materialized;
+  char body_ruby_fallback;
+  char header_ruby_fallback;
+  char body_limit_exceeded;
+  char buf_oom;
+  char has_ruby_io_callbacks;
+  char multi_counted_ruby_io_callbacks;
   unsigned int native_active;
   long forbid_reuse;
+
+  curb_native_buf body_buf;
+  curb_native_buf header_buf;
 
   struct curl_slist *curl_headers;
   struct curl_slist *curl_proxy_headers;
@@ -150,6 +169,7 @@ VALUE curb_escape_string(CURL *curl, VALUE str, VALUE error_class, const char *e
 VALUE ruby_curl_easy_setup(ruby_curl_easy *rbce);
 VALUE ruby_curl_easy_cleanup(VALUE self, ruby_curl_easy *rbce);
 VALUE rb_curl_easy_take_callback_error(ruby_curl_easy *rbce);
+void rb_curl_easy_finalize_native_buffers(ruby_curl_easy *rbce);
 
 void init_curb_easy();
 

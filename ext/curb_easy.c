@@ -909,11 +909,63 @@ static void store_protected_callback_error(ruby_curl_easy *rbce, int store_stand
   }
 }
 
+static void curb_native_buf_free(curb_native_buf *buf) {
+  if (buf && buf->data) {
+    free(buf->data);
+    buf->data = NULL;
+  }
+  if (buf) {
+    buf->len = 0;
+    buf->cap = 0;
+  }
+}
+
+void rb_curl_easy_finalize_native_buffers(ruby_curl_easy *rbce) {
+  if (!rbce) {
+    return;
+  }
+
+  if (rbce->buf_oom) {
+    rbce->buf_oom = 0;
+    if (NIL_P(rbce->callback_error)) {
+      VALUE exc = rb_exc_new_cstr(rb_eNoMemError, "Failed to allocate response buffer");
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, exc);
+    }
+  } else if (rbce->body_limit_exceeded) {
+    rbce->body_limit_exceeded = 0;
+    if (NIL_P(rbce->callback_error)) {
+      VALUE exc = rb_exc_new_cstr(eCurlErrFileSizeExceeded, "Maximum body size exceeded");
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, exc);
+    }
+  }
+
+  /* If a chunked transfer with unknown Content-Length grew geometrically and
+   * left significant excess capacity, trim the native buffer so an unread
+   * body doesn't hold unused memory. */
+  if (rbce->body_buf_active && !rbce->body_materialized &&
+      rbce->body_buf.data && rbce->body_buf.cap > (64 * 1024) &&
+      rbce->body_buf.cap - rbce->body_buf.len > rbce->body_buf.len / 4) {
+    if (rbce->body_buf.len == 0) {
+      curb_native_buf_free(&rbce->body_buf);
+    } else {
+      char *shrunk = (char *)realloc(rbce->body_buf.data, rbce->body_buf.len);
+      if (shrunk) {
+        rbce->body_buf.data = shrunk;
+        rbce->body_buf.cap = rbce->body_buf.len;
+      }
+    }
+  }
+}
+
 VALUE rb_curl_easy_take_callback_error(ruby_curl_easy *rbce) {
   VALUE exception = Qnil;
 
   if (!rbce) {
     return Qnil;
+  }
+
+  if (rbce->buf_oom || rbce->body_limit_exceeded) {
+    rb_curl_easy_finalize_native_buffers(rbce);
   }
 
   exception = rbce->callback_error;
@@ -1027,55 +1079,74 @@ static int ruby_curl_easy_body_limit_exceeded(ruby_curl_easy *rbce, size_t total
   return 0;
 }
 
-/* Initial capacity for the default body/header buffers. rb_str_buf_cat grows
- * them geometrically, so starting small costs a few reallocations at most,
- * while a large fixed reservation stays attached to every returned body_str
- * (a 2 KB response used to keep 32 KB alive). */
-#define CURB_DEFAULT_BODY_BUFFER_CAPA 0
-#define CURB_DEFAULT_HEADER_BUFFER_CAPA 0
+/* Native C buffer sizing constants for default body/header write callbacks.
+ * Using plain malloc/realloc/free keeps default callbacks 100% free of Ruby
+ * VM calls so curl_multi_perform can release the GVL when no Ruby I/O
+ * callbacks are armed, and eliminates per-chunk rb_protect + Hash overhead. */
+#define CURB_NATIVE_BUF_PREALLOC_CAP (64 * 1024 * 1024)
+#define CURB_NATIVE_BUF_HEADER_INIT_CAP 1024
+#define CURB_NATIVE_BUF_BODY_INIT_CAP 4096
+#define CURB_NATIVE_BUF_REUSE_BODY_MAX (64 * 1024)
+#define CURB_NATIVE_BUF_REUSE_HEADER_MAX (16 * 1024)
 
-struct default_write_args {
+static int curb_native_buf_reserve(curb_native_buf *buf, size_t min_cap) {
+  size_t new_cap;
+  char *new_data;
+
+  if (min_cap <= buf->cap) {
+    return 1;
+  }
+
+  new_cap = buf->cap;
+  if (new_cap == 0) {
+    new_cap = min_cap;
+  } else {
+    while (new_cap < min_cap) {
+      if (new_cap > SIZE_MAX / 2) {
+        new_cap = min_cap;
+        break;
+      }
+      new_cap *= 2;
+    }
+  }
+
+  new_data = (char *)realloc(buf->data, new_cap);
+  if (!new_data) {
+    return 0;
+  }
+  buf->data = new_data;
+  buf->cap = new_cap;
+  return 1;
+}
+
+struct default_ruby_write_args {
   ruby_curl_easy *rbce;
   char *stream;
   size_t total;
-  size_t written;
   VALUE opt_key;
-  int check_body_limit;
-  long initial_capa;
+  size_t written;
 };
 
-static VALUE default_write_handler_protected(VALUE argp) {
-  struct default_write_args *args = (struct default_write_args *)argp;
-  ruby_curl_easy *rbce = args->rbce;
-  VALUE out;
-
-  if (args->check_body_limit && ruby_curl_easy_body_limit_exceeded(rbce, args->total)) {
-    args->written = 0;
-    return Qnil;
-  }
-
-  out = rb_hash_aref(rbce->opts, args->opt_key);
+static VALUE default_write_ruby_fallback_protected(VALUE argp) {
+  struct default_ruby_write_args *args = (struct default_ruby_write_args *)argp;
+  VALUE out = rb_hash_aref(args->rbce->opts, args->opt_key);
   if (NIL_P(out)) {
-    out = rb_str_buf_new(args->initial_capa);
-    rb_hash_aset(rbce->opts, args->opt_key, out);
+    out = rb_str_buf_new(0);
+    rb_hash_aset(args->rbce->opts, args->opt_key, out);
   }
   rb_str_buf_cat(out, args->stream, (long)args->total);
   args->written = args->total;
   return Qnil;
 }
 
-/* Default body handler appends to easy.body_data buffer */
-static size_t default_body_handler(char *stream,
-                                   size_t size,
-                                   size_t nmemb,
-                                   void *userdata) {
-  ruby_curl_easy *rbce = (ruby_curl_easy *)userdata;
-  struct default_write_args args = {
-    rbce, stream, size * nmemb, 0, sym_body_data, 1, CURB_DEFAULT_BODY_BUFFER_CAPA
-  };
+static size_t default_write_ruby_fallback(ruby_curl_easy *rbce,
+                                          char *stream,
+                                          size_t total,
+                                          VALUE opt_key) {
+  struct default_ruby_write_args args = { rbce, stream, total, opt_key, 0 };
   int state = 0;
 
-  rb_protect(default_write_handler_protected, (VALUE)&args, &state);
+  rb_protect(default_write_ruby_fallback_protected, (VALUE)&args, &state);
   if (state != 0) {
     store_protected_callback_error(rbce, 1);
     return 0;
@@ -1083,23 +1154,123 @@ static size_t default_body_handler(char *stream,
   return args.written;
 }
 
-/* Default header handler appends to easy.header_data buffer */
+/* Default body handler appends to native C body_buf (GVL-free safe) */
+static size_t default_body_handler(char *stream,
+                                   size_t size,
+                                   size_t nmemb,
+                                   void *userdata) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)userdata;
+  size_t total;
+  size_t needed;
+
+  if (size != 0 && nmemb > SIZE_MAX / size) {
+    rbce->buf_oom = 1;
+    return 0;
+  }
+  total = size * nmemb;
+
+  if (rbce->max_body_bytes > 0) {
+    if ((curl_off_t)total > rbce->max_body_bytes - rbce->downloaded_body_bytes) {
+      rbce->body_limit_exceeded = 1;
+      return 0;
+    }
+    rbce->downloaded_body_bytes += (curl_off_t)total;
+  }
+
+  if (rbce->body_ruby_fallback) {
+    return default_write_ruby_fallback(rbce, stream, total, sym_body_data);
+  }
+
+  if (total == 0) {
+    return 0;
+  }
+
+  if (rbce->body_buf.len > SIZE_MAX - total) {
+    rbce->buf_oom = 1;
+    return 0;
+  }
+  needed = rbce->body_buf.len + total;
+
+  if (rbce->body_buf.len == 0) {
+    size_t target = needed < CURB_NATIVE_BUF_BODY_INIT_CAP ? CURB_NATIVE_BUF_BODY_INIT_CAP : needed;
+#ifdef HAVE_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
+    curl_off_t cl = -1;
+    if (curl_easy_getinfo(rbce->curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK && cl > 0) {
+      curl_off_t cap_cl = cl;
+      if (rbce->max_body_bytes > 0 && cap_cl > rbce->max_body_bytes) {
+        cap_cl = rbce->max_body_bytes;
+      }
+      if (cap_cl > (curl_off_t)CURB_NATIVE_BUF_PREALLOC_CAP) {
+        cap_cl = (curl_off_t)CURB_NATIVE_BUF_PREALLOC_CAP;
+      }
+      target = (size_t)cap_cl > needed ? (size_t)cap_cl : needed;
+    }
+#endif
+    if (target > rbce->body_buf.cap) {
+      if (!curb_native_buf_reserve(&rbce->body_buf, target)) {
+        if (target == needed || !curb_native_buf_reserve(&rbce->body_buf, needed)) {
+          rbce->buf_oom = 1;
+          return 0;
+        }
+      }
+    }
+  } else if (needed > rbce->body_buf.cap) {
+    if (!curb_native_buf_reserve(&rbce->body_buf, needed)) {
+      rbce->buf_oom = 1;
+      return 0;
+    }
+  }
+
+  memcpy(rbce->body_buf.data + rbce->body_buf.len, stream, total);
+  rbce->body_buf.len = needed;
+  return total;
+}
+
+/* Default header handler appends to native C header_buf (GVL-free safe) */
 static size_t default_header_handler(char *stream,
                                      size_t size,
                                      size_t nmemb,
                                      void *userdata) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)userdata;
-  struct default_write_args args = {
-    rbce, stream, size * nmemb, 0, sym_header_data, 0, CURB_DEFAULT_HEADER_BUFFER_CAPA
-  };
-  int state = 0;
+  size_t total;
+  size_t needed;
 
-  rb_protect(default_write_handler_protected, (VALUE)&args, &state);
-  if (state != 0) {
-    store_protected_callback_error(rbce, 1);
+  if (size != 0 && nmemb > SIZE_MAX / size) {
+    rbce->buf_oom = 1;
     return 0;
   }
-  return args.written;
+  total = size * nmemb;
+  if (rbce->header_ruby_fallback) {
+    return default_write_ruby_fallback(rbce, stream, total, sym_header_data);
+  }
+  if (total == 0) {
+    return 0;
+  }
+
+  if (rbce->header_buf.len > SIZE_MAX - total) {
+    rbce->buf_oom = 1;
+    return 0;
+  }
+  needed = rbce->header_buf.len + total;
+
+  if (rbce->header_buf.len == 0 && rbce->header_buf.cap < CURB_NATIVE_BUF_HEADER_INIT_CAP) {
+    size_t target = needed < CURB_NATIVE_BUF_HEADER_INIT_CAP ? CURB_NATIVE_BUF_HEADER_INIT_CAP : needed;
+    if (!curb_native_buf_reserve(&rbce->header_buf, target)) {
+      if (target == needed || !curb_native_buf_reserve(&rbce->header_buf, needed)) {
+        rbce->buf_oom = 1;
+        return 0;
+      }
+    }
+  } else if (needed > rbce->header_buf.cap) {
+    if (!curb_native_buf_reserve(&rbce->header_buf, needed)) {
+      rbce->buf_oom = 1;
+      return 0;
+    }
+  }
+
+  memcpy(rbce->header_buf.data + rbce->header_buf.len, stream, total);
+  rbce->header_buf.len = needed;
+  return total;
 }
 
 struct read_handler_args {
@@ -1647,6 +1818,18 @@ static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
   ruby_curl_easy_clear_connect_to_list(rbce);
   curb_clear_network_allowed_cidr_rules(rbce);
   curb_clear_network_allowed_hosts(rbce);
+  curb_native_buf_free(&rbce->body_buf);
+  curb_native_buf_free(&rbce->header_buf);
+  rbce->body_buf_active = 0;
+  rbce->header_buf_active = 0;
+  rbce->body_materialized = 0;
+  rbce->header_materialized = 0;
+  rbce->body_ruby_fallback = 0;
+  rbce->header_ruby_fallback = 0;
+  rbce->body_limit_exceeded = 0;
+  rbce->buf_oom = 0;
+  rbce->has_ruby_io_callbacks = 0;
+  rbce->multi_counted_ruby_io_callbacks = 0;
 
   if (rbce->curl) {
     /* disable any progress or debug events */
@@ -1691,7 +1874,9 @@ static size_t curl_easy_memsize(const void *ptr) {
   size_t size = sizeof(ruby_curl_easy);
   /* Note: We don't count curl_slist or CURL handle memory as they're
    * managed by libcurl and would require complex introspection */
-  (void)rbce; /* silence unused warning */
+  if (rbce) {
+    size += rbce->body_buf.cap + rbce->header_buf.cap;
+  }
   return size;
 }
 
@@ -1784,6 +1969,22 @@ static void ruby_curl_easy_zero(VALUE self, ruby_curl_easy *rbce) {
   rbce->network_allowed_host_count = 0;
   rbce->network_allowed_cidr_rules_set = 0;
   rbce->network_allowed_hosts_set = 0;
+  rbce->body_buf.data = NULL;
+  rbce->body_buf.len = 0;
+  rbce->body_buf.cap = 0;
+  rbce->header_buf.data = NULL;
+  rbce->header_buf.len = 0;
+  rbce->header_buf.cap = 0;
+  rbce->body_buf_active = 0;
+  rbce->header_buf_active = 0;
+  rbce->body_materialized = 0;
+  rbce->header_materialized = 0;
+  rbce->body_ruby_fallback = 0;
+  rbce->header_ruby_fallback = 0;
+  rbce->body_limit_exceeded = 0;
+  rbce->buf_oom = 0;
+  rbce->has_ruby_io_callbacks = 0;
+  rbce->multi_counted_ruby_io_callbacks = 0;
   rbce->attached_multi = NULL;
   /* Callers that may hold a stream close it before zeroing. */
   rbce->stderr_file = NULL;
@@ -2008,6 +2209,21 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   newrbce->network_allowed_hosts = NULL;
   newrbce->network_allowed_host_count = 0;
   newrbce->network_allowed_hosts_set = 0;
+  newrbce->body_buf.data = NULL;
+  newrbce->body_buf.len = 0;
+  newrbce->body_buf.cap = 0;
+  newrbce->header_buf.data = NULL;
+  newrbce->header_buf.len = 0;
+  newrbce->header_buf.cap = 0;
+  newrbce->body_buf_active = 0;
+  newrbce->header_buf_active = 0;
+  newrbce->body_materialized = 0;
+  newrbce->header_materialized = 0;
+  newrbce->body_ruby_fallback = 0;
+  newrbce->header_ruby_fallback = 0;
+  newrbce->body_limit_exceeded = 0;
+  newrbce->buf_oom = 0;
+  newrbce->multi_counted_ruby_io_callbacks = 0;
   newrbce->stderr_file = NULL;
 
   /* now deep copy */
@@ -2097,6 +2313,33 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
 
   if (rbce->opts != Qnil) {
     CURB_OBJ_WRITE(clone, &newrbce->opts, rb_funcall(rbce->opts, idDup, 0));
+  }
+
+  /* Copy any un-materialized native response buffers so the clone preserves
+   * body_str/header_str without mutating the source handle. */
+  if (rbce->body_buf_active && !rbce->body_materialized) {
+    newrbce->body_buf_active = 1;
+    if (rbce->body_buf.len > 0 && rbce->body_buf.data) {
+      newrbce->body_buf.data = (char *)malloc(rbce->body_buf.len);
+      if (!newrbce->body_buf.data) {
+        rb_raise(rb_eNoMemError, "Failed to duplicate response body buffer");
+      }
+      memcpy(newrbce->body_buf.data, rbce->body_buf.data, rbce->body_buf.len);
+      newrbce->body_buf.len = rbce->body_buf.len;
+      newrbce->body_buf.cap = rbce->body_buf.len;
+    }
+  }
+  if (rbce->header_buf_active && !rbce->header_materialized) {
+    newrbce->header_buf_active = 1;
+    if (rbce->header_buf.len > 0 && rbce->header_buf.data) {
+      newrbce->header_buf.data = (char *)malloc(rbce->header_buf.len);
+      if (!newrbce->header_buf.data) {
+        rb_raise(rb_eNoMemError, "Failed to duplicate response header buffer");
+      }
+      memcpy(newrbce->header_buf.data, rbce->header_buf.data, rbce->header_buf.len);
+      newrbce->header_buf.len = rbce->header_buf.len;
+      newrbce->header_buf.cap = rbce->header_buf.len;
+    }
   }
 
   if (newrbce->opts != Qnil) {
@@ -2198,11 +2441,21 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
   ruby_curl_easy_detach(self, rbce);
 
   opts_dup = rb_funcall(rbce->opts, idDup, 0);
+  if (rbce->body_buf_active && !rbce->body_materialized) {
+    VALUE body_val = rb_str_new(rbce->body_buf.data ? rbce->body_buf.data : "", (long)rbce->body_buf.len);
+    rb_hash_aset(opts_dup, sym_body_data, body_val);
+  }
+  if (rbce->header_buf_active && !rbce->header_materialized) {
+    VALUE header_val = rb_str_new(rbce->header_buf.data ? rbce->header_buf.data : "", (long)rbce->header_buf.len);
+    rb_hash_aset(opts_dup, sym_header_data, header_val);
+  }
   if (rbce->max_body_bytes > 0) {
     rb_hash_aset(opts_dup, rb_easy_hkey("max_body_bytes"), LL2NUM(rbce->max_body_bytes));
   }
 
   ruby_curl_easy_cleanup(self, rbce);
+  curb_native_buf_free(&rbce->body_buf);
+  curb_native_buf_free(&rbce->header_buf);
   curl_easy_reset(rbce->curl);
   /* reset restored libcurl's default stderr, so ours is unused now. */
   ruby_curl_easy_close_stderr_file(rbce);
@@ -4644,25 +4897,58 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 
   // body/header procs
   rbce->downloaded_body_bytes = 0;
+  rbce->body_ruby_fallback = 0;
+  rbce->header_ruby_fallback = 0;
+  rbce->body_limit_exceeded = 0;
+  rbce->buf_oom = 0;
 
-  if (!NIL_P(rb_hash_aref(rbce->opts, sym_body_proc))) {
+  VALUE body_proc = rb_hash_aref(rbce->opts, sym_body_proc);
+  VALUE header_proc = rb_hash_aref(rbce->opts, sym_header_proc);
+  VALUE progress_proc = rb_hash_aref(rbce->opts, sym_progress_proc);
+  VALUE debug_proc = rb_hash_aref(rbce->opts, sym_debug_proc);
+
+  if (!NIL_P(body_proc)) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, (curl_write_callback)&proc_data_handler_body);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, rbce);
     /* clear out the body_data if it was set */
+    curb_native_buf_free(&rbce->body_buf);
+    rbce->body_buf_active = 0;
+    rbce->body_materialized = 0;
     rb_hash_delete(rbce->opts, sym_body_data);
   } else {
-    rb_hash_aset(rbce->opts, sym_body_data, rb_str_buf_new(CURB_DEFAULT_BODY_BUFFER_CAPA));
+    if (rbce->body_buf.cap > CURB_NATIVE_BUF_REUSE_BODY_MAX) {
+      curb_native_buf_free(&rbce->body_buf);
+    } else {
+      rbce->body_buf.len = 0;
+    }
+    if (rbce->body_materialized) {
+      rb_hash_delete(rbce->opts, sym_body_data);
+      rbce->body_materialized = 0;
+    }
+    rbce->body_buf_active = 1;
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, (curl_write_callback)&default_body_handler);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, rbce);
   }
 
-  if (!NIL_P(rb_hash_aref(rbce->opts, sym_header_proc))) {
+  if (!NIL_P(header_proc)) {
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, (curl_write_callback)&proc_data_handler_header);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, rbce);
     /* clear out the header_data if it was set */
+    curb_native_buf_free(&rbce->header_buf);
+    rbce->header_buf_active = 0;
+    rbce->header_materialized = 0;
     rb_hash_delete(rbce->opts, sym_header_data);
   } else {
-    rb_hash_aset(rbce->opts, sym_header_data, rb_str_buf_new(CURB_DEFAULT_HEADER_BUFFER_CAPA));
+    if (rbce->header_buf.cap > CURB_NATIVE_BUF_REUSE_HEADER_MAX) {
+      curb_native_buf_free(&rbce->header_buf);
+    } else {
+      rbce->header_buf.len = 0;
+    }
+    if (rbce->header_materialized) {
+      rb_hash_delete(rbce->opts, sym_header_data);
+      rbce->header_materialized = 0;
+    }
+    rbce->header_buf_active = 1;
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, (curl_write_callback)&default_header_handler);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, rbce);
   }
@@ -4678,7 +4964,7 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   }
 
   // progress and debug procs
-  if (!NIL_P(rb_hash_aref(rbce->opts, sym_progress_proc))) {
+  if (!NIL_P(progress_proc)) {
 #ifdef HAVE_CURLOPT_XFERINFOFUNCTION
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &proc_xferinfo_handler);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, rbce);
@@ -4696,7 +4982,7 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 #endif
   }
 
-  if (!NIL_P(rb_hash_aref(rbce->opts, sym_debug_proc))) {
+  if (!NIL_P(debug_proc)) {
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, (curl_debug_callback)&proc_debug_handler);
     curl_easy_setopt(curl, CURLOPT_DEBUGDATA, rbce);
     curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
@@ -4705,6 +4991,13 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, NULL);
     curl_easy_setopt(curl, CURLOPT_DEBUGDATA, rbce);
     curl_easy_setopt(curl, CURLOPT_VERBOSE, (long)rbce->verbose);
+  }
+
+  rbce->has_ruby_io_callbacks =
+    (!NIL_P(body_proc) || !NIL_P(header_proc) || !NIL_P(progress_proc) ||
+     !NIL_P(debug_proc) || !NIL_P(rb_hash_aref(rbce->opts, sym_upload))) ? 1 : 0;
+  if (rbce->attached_multi) {
+    rb_curl_multi_sync_easy_callbacks((ruby_curl_multi *)rbce->attached_multi, rbce);
   }
 
   /* general opts */
@@ -5538,12 +5831,50 @@ static VALUE ruby_curl_easy_perform_put(int argc, VALUE *argv, VALUE self) {
  * is populated by the default +on_body+ handler - if you supply
  * your own body handler, this string will be empty.
  */
+static VALUE curb_materialize_native_buf(ruby_curl_easy *rbce,
+                                         curb_native_buf *buf,
+                                         char *active_flag,
+                                         char *materialized_flag,
+                                         char *ruby_fallback_flag,
+                                         VALUE opt_key,
+                                         size_t reuse_max) {
+  if (*active_flag && !*materialized_flag) {
+    VALUE str;
+    if (buf->len > (size_t)LONG_MAX) {
+      rb_raise(rb_eRangeError, "Response buffer is too large for a Ruby String");
+    }
+    str = rb_str_new(buf->data ? buf->data : "", (long)buf->len);
+    rb_hash_aset(rbce->opts, opt_key, str);
+    *materialized_flag = 1;
+    if (buf->cap > reuse_max) {
+      curb_native_buf_free(buf);
+    } else {
+      buf->len = 0;
+    }
+    /* If accessed mid-transfer (only possible from a Ruby callback where GVL
+     * is held), route subsequent default writes for this transfer directly to
+     * the materialized Ruby String so live growth and FrozenError semantics
+     * match legacy behavior. */
+    if (rb_curl_multi_easy_performing(rbce)) {
+      *ruby_fallback_flag = 1;
+    }
+    return str;
+  }
+  return rb_hash_aref(rbce->opts, opt_key);
+}
+
 static VALUE ruby_curl_easy_body_str_get(VALUE self) {
   /*
      TODO: can we force_encoding on the return here if we see charset=utf-8 in the content-type header?
      Content-Type: application/json; charset=utf-8
   */
-  CURB_OBJECT_HGETTER(ruby_curl_easy, body_data);
+  ruby_curl_easy *rbce;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
+  ruby_curl_easy_check_access(rbce);
+  return curb_materialize_native_buf(rbce, &rbce->body_buf,
+                                     &rbce->body_buf_active, &rbce->body_materialized,
+                                     &rbce->body_ruby_fallback,
+                                     sym_body_data, CURB_NATIVE_BUF_REUSE_BODY_MAX);
 }
 
 /*
@@ -5593,7 +5924,13 @@ static VALUE ruby_curl_easy_max_body_bytes_get(VALUE self) {
  * your own header handler, this string will be empty.
  */
 static VALUE ruby_curl_easy_header_str_get(VALUE self) {
-  CURB_OBJECT_HGETTER(ruby_curl_easy, header_data);
+  ruby_curl_easy *rbce;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
+  ruby_curl_easy_check_access(rbce);
+  return curb_materialize_native_buf(rbce, &rbce->header_buf,
+                                     &rbce->header_buf_active, &rbce->header_materialized,
+                                     &rbce->header_ruby_fallback,
+                                     sym_header_data, CURB_NATIVE_BUF_REUSE_HEADER_MAX);
 }
 
 
