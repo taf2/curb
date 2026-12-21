@@ -2515,4 +2515,57 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     threads.each(&:join)
   end
 
+  def test_large_header_collections_preserve_exact_order_and_cookie_appending
+    received_headers = []
+    server = TCPServer.new('127.0.0.1', 0)
+    port = server.addr[1]
+    accept_thread = Thread.new do
+      2.times do
+        client = server.accept
+        raw = +''
+        while (line = client.gets)
+          raw << line
+          break if line == "\r\n"
+        end
+        received_headers << raw
+        client.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        client.close
+      end
+    end
+
+    url = "http://127.0.0.1:#{port}/headers"
+
+    # Hash headers (200 headers) + manual cookies
+    hash_headers = {}
+    200.times { |i| hash_headers["X-Hash-#{format('%03d', i)}"] = "val-#{i}" }
+    e1 = Curl::Easy.new(url)
+    e1.headers = hash_headers
+    e1.cookies = "session=abc"
+    e1.perform
+    assert_equal 'ok', e1.body_str
+
+    # Array headers (200 headers)
+    array_headers = Array.new(200) { |i| "X-Arr-#{format('%03d', i)}: val-#{i}" }
+    e2 = Curl::Easy.new(url)
+    e2.headers = array_headers
+    e2.perform
+    assert_equal 'ok', e2.body_str
+
+    accept_thread.join
+
+    hash_lines = received_headers[0].lines.map(&:strip).select { |l| l.start_with?('X-Hash-') }
+    assert_equal 200, hash_lines.length
+    assert_equal (0...200).map { |i| "X-Hash-#{format('%03d', i)}: val-#{i}" }, hash_lines
+    assert_match(/^Cookie: session=abc\r\n/, received_headers[0])
+
+    arr_lines = received_headers[1].lines.map(&:strip).select { |l| l.start_with?('X-Arr-') }
+    assert_equal 200, arr_lines.length
+    assert_equal array_headers, arr_lines
+  ensure
+    accept_thread.kill if defined?(accept_thread) && accept_thread&.alive?
+    server.close if defined?(server) && server && !server.closed?
+    e1.close if defined?(e1) && e1
+    e2.close if defined?(e2) && e2
+  end
+
 end

@@ -2151,18 +2151,36 @@ static VALUE ruby_curl_easy_initialize(int argc, VALUE *argv, VALUE self) {
   return self;
 }
 
-/* Helper to duplicate a curl_slist */
+/* Append to a curl_slist in O(1) by tracking the tail node. Using
+ * curl_slist_append(NULL, str) allocates via libcurl's own allocator so
+ * curl_slist_free_all(*head) stays safe across all libcurl builds without
+ * libcurl's O(n) tail traversal on every append. */
+static struct curl_slist *curb_slist_append_tail(struct curl_slist **head,
+                                                 struct curl_slist **tail,
+                                                 const char *str) {
+  struct curl_slist *node = curl_slist_append(NULL, str);
+  if (!node) {
+    return NULL;
+  }
+  if (*tail) {
+    (*tail)->next = node;
+  } else {
+    *head = node;
+  }
+  *tail = node;
+  return node;
+}
+
+/* Helper to duplicate a curl_slist in O(n) */
 static struct curl_slist *duplicate_curl_slist(struct curl_slist *list) {
     struct curl_slist *dup = NULL;
+    struct curl_slist *tail = NULL;
     struct curl_slist *tmp;
-    struct curl_slist *new_list;
     for (tmp = list; tmp; tmp = tmp->next) {
-        new_list = curl_slist_append(dup, tmp->data);
-        if (!new_list) {
+        if (!curb_slist_append_tail(&dup, &tail, tmp->data)) {
             if (dup) { curl_slist_free_all(dup); }
             rb_raise(rb_eNoMemError, "Failed to duplicate curl_slist");
         }
-        dup = new_list;
     }
     return dup;
 }
@@ -4732,6 +4750,7 @@ static int curb_slist_has_header(const struct curl_slist *list, const char *name
  * directly into a stack buffer (falling back to heap only for oversized lines)
  * so building HTTP/proxy header slists allocates zero Ruby Strings. */
 static void curb_append_header_pair(struct curl_slist **list,
+                                    struct curl_slist **tail,
                                     VALUE name_obj,
                                     VALUE value_obj,
                                     int allow_empty_removal,
@@ -4746,7 +4765,7 @@ static void curb_append_header_pair(struct curl_slist **list,
   size_t needed;
   char stack_buf[512];
   char *buf = stack_buf;
-  struct curl_slist *new_list;
+  struct curl_slist *node;
 
   curb_check_header_line_len(RSTRING_PTR(name), nlen, what);
   curb_check_header_line_len(RSTRING_PTR(value), vlen, what);
@@ -4768,42 +4787,42 @@ static void curb_append_header_pair(struct curl_slist **list,
   }
   buf[needed - 1] = '\0';
 
-  new_list = curl_slist_append(*list, buf);
+  node = curb_slist_append_tail(list, tail, buf);
   if (buf != stack_buf) {
     xfree(buf);
   }
   RB_GC_GUARD(name);
   RB_GC_GUARD(value);
 
-  if (!new_list) {
+  if (!node) {
     rb_raise(rb_eNoMemError, "%s", oom_msg);
   }
-  *list = new_list;
 }
 
 static void curb_append_header_line_obj(struct curl_slist **list,
+                                        struct curl_slist **tail,
                                         VALUE obj,
                                         int allow_empty_removal,
                                         const char *what,
                                         const char *oom_msg) {
   if (RB_TYPE_P(obj, T_ARRAY)) {
-    curb_append_header_pair(list, rb_ary_entry(obj, 0), rb_ary_entry(obj, 1),
+    curb_append_header_pair(list, tail, rb_ary_entry(obj, 0), rb_ary_entry(obj, 1),
                             allow_empty_removal, what, oom_msg);
   } else {
     VALUE line = RB_TYPE_P(obj, T_STRING) ? obj : rb_obj_as_string(obj);
     StringValue(line);
     curb_check_header_line(line, what);
-    struct curl_slist *new_list = curl_slist_append(*list, RSTRING_PTR(line));
+    struct curl_slist *node = curb_slist_append_tail(list, tail, RSTRING_PTR(line));
     RB_GC_GUARD(line);
-    if (!new_list) {
+    if (!node) {
       rb_raise(rb_eNoMemError, "%s", oom_msg);
     }
-    *list = new_list;
   }
 }
 
 struct header_hash_foreach_args {
   struct curl_slist **list;
+  struct curl_slist **tail;
   int allow_empty_removal;
   const char *what;
   const char *oom_msg;
@@ -4811,34 +4830,37 @@ struct header_hash_foreach_args {
 
 static int curb_header_hash_foreach_cb(VALUE key, VALUE val, VALUE arg) {
   struct header_hash_foreach_args *a = (struct header_hash_foreach_args *)arg;
-  curb_append_header_pair(a->list, key, val, a->allow_empty_removal, a->what, a->oom_msg);
+  curb_append_header_pair(a->list, a->tail, key, val, a->allow_empty_removal, a->what, a->oom_msg);
   return ST_CONTINUE;
 }
 
 static void curb_append_headers_collection(struct curl_slist **list,
+                                           struct curl_slist **tail,
                                            VALUE headers,
                                            int allow_empty_removal,
                                            const char *what,
                                            const char *oom_msg) {
   if (RB_TYPE_P(headers, T_HASH)) {
-    struct header_hash_foreach_args a = { list, allow_empty_removal, what, oom_msg };
+    struct header_hash_foreach_args a = { list, tail, allow_empty_removal, what, oom_msg };
     rb_hash_foreach(headers, curb_header_hash_foreach_cb, (VALUE)&a);
   } else if (RB_TYPE_P(headers, T_ARRAY)) {
     long i;
     for (i = 0; i < RARRAY_LEN(headers); i++) {
-      curb_append_header_line_obj(list, rb_ary_entry(headers, i), allow_empty_removal, what, oom_msg);
+      curb_append_header_line_obj(list, tail, rb_ary_entry(headers, i), allow_empty_removal, what, oom_msg);
     }
   } else {
-    curb_append_header_line_obj(list, headers, allow_empty_removal, what, oom_msg);
+    curb_append_header_line_obj(list, tail, headers, allow_empty_removal, what, oom_msg);
   }
 }
 
-static void curb_append_cookie_header(struct curl_slist **list, VALUE cookies) {
+static void curb_append_cookie_header(struct curl_slist **list,
+                                      struct curl_slist **tail,
+                                      VALUE cookies) {
   long clen = RSTRING_LEN(cookies);
   size_t needed;
   char stack_buf[512];
   char *buf = stack_buf;
-  struct curl_slist *new_list;
+  struct curl_slist *node;
 
   if ((size_t)clen > SIZE_MAX - 9) {
     rb_raise(rb_eNoMemError, "Failed to append to headers list");
@@ -4852,16 +4874,15 @@ static void curb_append_cookie_header(struct curl_slist **list, VALUE cookies) {
   memcpy(buf + 8, RSTRING_PTR(cookies), (size_t)clen);
   buf[8 + clen] = '\0';
 
-  new_list = curl_slist_append(*list, buf);
+  node = curb_slist_append_tail(list, tail, buf);
   if (buf != stack_buf) {
     xfree(buf);
   }
   RB_GC_GUARD(cookies);
 
-  if (!new_list) {
+  if (!node) {
     rb_raise(rb_eNoMemError, "Failed to append to headers list");
   }
-  *list = new_list;
 }
 
 static void curb_append_string_slist_array(struct curl_slist **list,
@@ -4869,7 +4890,11 @@ static void curb_append_string_slist_array(struct curl_slist **list,
                                            int check_crlf,
                                            const char *what,
                                            const char *oom_msg) {
+  struct curl_slist *tail = *list;
   long i;
+  if (tail) {
+    while (tail->next) tail = tail->next;
+  }
   for (i = 0; i < RARRAY_LEN(ary); i++) {
     VALUE item = rb_ary_entry(ary, i);
     VALUE str = RB_TYPE_P(item, T_STRING) ? item : rb_obj_as_string(item);
@@ -4877,12 +4902,11 @@ static void curb_append_string_slist_array(struct curl_slist **list,
     if (check_crlf) {
       curb_check_header_line(str, what);
     }
-    struct curl_slist *new_list = curl_slist_append(*list, RSTRING_PTR(str));
+    struct curl_slist *node = curb_slist_append_tail(list, &tail, RSTRING_PTR(str));
     RB_GC_GUARD(str);
-    if (!new_list) {
+    if (!node) {
       rb_raise(rb_eNoMemError, "%s", oom_msg);
     }
-    *list = new_list;
   }
 }
 
@@ -5400,27 +5424,28 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
 
   {
+    struct curl_slist *hdrs_tail = NULL;
     VALUE headers = rb_hash_aref(rbce->opts, sym_headers);
     if (!NIL_P(headers)) {
-      curb_append_headers_collection(hdrs, headers, 1, "HTTP header", "Failed to append to header list");
+      curb_append_headers_collection(hdrs, &hdrs_tail, headers, 1, "HTTP header", "Failed to append to header list");
     }
-  }
 
-  /* cookies=: libcurl sends CURLOPT_COOKIE to every host a redirect reaches,
-   * but drops a custom Cookie header on cross-host redirects (7.83+). So
-   * send it as a header, unless the cookie engine is on: libcurl would then
-   * emit a second Cookie line, so CURLOPT_COOKIE is kept to merge them. */
-  curl_easy_setopt(curl, CURLOPT_COOKIE, NULL);
-  {
-    VALUE cookies = curb_easy_opt_string_sym(rbce, sym_cookies);
-    if (!NIL_P(cookies)) {
-      curb_check_header_line(cookies, "cookies");
-      if (rbce->enable_cookies || rbce->cookielist_engine_enabled) {
-        curl_easy_setopt(curl, CURLOPT_COOKIE, RSTRING_PTR(cookies));
-        RB_GC_GUARD(cookies);
-      } else if (RSTRING_LEN(cookies) > 0 && !curb_slist_has_header(*hdrs, "Cookie")) {
-        /* An explicit Cookie header already wins over cookies=, as before. */
-        curb_append_cookie_header(hdrs, cookies);
+    /* cookies=: libcurl sends CURLOPT_COOKIE to every host a redirect reaches,
+     * but drops a custom Cookie header on cross-host redirects (7.83+). So
+     * send it as a header, unless the cookie engine is on: libcurl would then
+     * emit a second Cookie line, so CURLOPT_COOKIE is kept to merge them. */
+    curl_easy_setopt(curl, CURLOPT_COOKIE, NULL);
+    {
+      VALUE cookies = curb_easy_opt_string_sym(rbce, sym_cookies);
+      if (!NIL_P(cookies)) {
+        curb_check_header_line(cookies, "cookies");
+        if (rbce->enable_cookies || rbce->cookielist_engine_enabled) {
+          curl_easy_setopt(curl, CURLOPT_COOKIE, RSTRING_PTR(cookies));
+          RB_GC_GUARD(cookies);
+        } else if (RSTRING_LEN(cookies) > 0 && !curb_slist_has_header(*hdrs, "Cookie")) {
+          /* An explicit Cookie header already wins over cookies=, as before. */
+          curb_append_cookie_header(hdrs, &hdrs_tail, cookies);
+        }
       }
     }
   }
@@ -5434,9 +5459,10 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   curl_easy_setopt(curl, CURLOPT_PROXYHEADER, NULL);
 
   {
+    struct curl_slist *phdrs_tail = NULL;
     VALUE proxy_headers = rb_hash_aref(rbce->opts, sym_proxy_headers);
     if (!NIL_P(proxy_headers)) {
-      curb_append_headers_collection(phdrs, proxy_headers, 0, "HTTP proxy header", "Failed to append to proxy header list");
+      curb_append_headers_collection(phdrs, &phdrs_tail, proxy_headers, 0, "HTTP proxy header", "Failed to append to proxy header list");
       if (*phdrs) {
         curl_easy_setopt(curl, CURLOPT_PROXYHEADER, *phdrs);
       }
@@ -7245,62 +7271,53 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
 #endif
 #ifdef HAVE_CURLOPT_RESOLVE
   case CURLOPT_RESOLVE: {
-    struct curl_slist *list = NULL;
+    struct curl_slist *tail = NULL;
     ruby_curl_easy_clear_resolve_list(rbce);
     if (NIL_P(val)) {
       /* When nil is passed, we clear any previous resolve list */
-      list = NULL;
+      rbce->curl_resolve = NULL;
     } else if (TYPE(val) == T_ARRAY) {
       long i, len = RARRAY_LEN(val);
       for (i = 0; i < len; i++) {
         VALUE item = rb_ary_entry(val, i);
-        struct curl_slist *new_list = curl_slist_append(list, StringValueCStr(item));
-        if (!new_list) {
-          curl_slist_free_all(list);
+        if (!curb_slist_append_tail(&rbce->curl_resolve, &tail, StringValueCStr(item))) {
+          ruby_curl_easy_clear_resolve_list(rbce);
           rb_raise(rb_eNoMemError, "Failed to append to resolve list");
         }
-        list = new_list;
       }
     } else {
       /* If a single string is passed, use it directly */
-      list = curl_slist_append(NULL, StringValueCStr(val));
-      if (!list) {
+      if (!curb_slist_append_tail(&rbce->curl_resolve, &tail, StringValueCStr(val))) {
         rb_raise(rb_eNoMemError, "Failed to create resolve list");
       }
     }
-    /* Save the list pointer in the ruby_curl_easy structure for cleanup later */
-    rbce->curl_resolve = list;
     rb_hash_aset(rbce->opts, sym_resolve, val);
-    curl_easy_setopt(rbce->curl, CURLOPT_RESOLVE, list);
+    curl_easy_setopt(rbce->curl, CURLOPT_RESOLVE, rbce->curl_resolve);
     rbce->safety_mutation_seq++;
   } break;
 #endif
 #ifdef HAVE_CURLOPT_CONNECT_TO
   case CURLOPT_CONNECT_TO: {
-    struct curl_slist *list = NULL;
+    struct curl_slist *tail = NULL;
     ruby_curl_easy_clear_connect_to_list(rbce);
     if (NIL_P(val)) {
-      list = NULL;
+      rbce->curl_connect_to = NULL;
     } else if (TYPE(val) == T_ARRAY) {
       long i, len = RARRAY_LEN(val);
       for (i = 0; i < len; i++) {
         VALUE item = rb_ary_entry(val, i);
-        struct curl_slist *new_list = curl_slist_append(list, StringValueCStr(item));
-        if (!new_list) {
-          curl_slist_free_all(list);
+        if (!curb_slist_append_tail(&rbce->curl_connect_to, &tail, StringValueCStr(item))) {
+          ruby_curl_easy_clear_connect_to_list(rbce);
           rb_raise(rb_eNoMemError, "Failed to append to connect-to list");
         }
-        list = new_list;
       }
     } else {
-      list = curl_slist_append(NULL, StringValueCStr(val));
-      if (!list) {
+      if (!curb_slist_append_tail(&rbce->curl_connect_to, &tail, StringValueCStr(val))) {
         rb_raise(rb_eNoMemError, "Failed to create connect-to list");
       }
     }
-    rbce->curl_connect_to = list;
     rb_hash_aset(rbce->opts, sym_connect_to, val);
-    curl_easy_setopt(rbce->curl, CURLOPT_CONNECT_TO, list);
+    curl_easy_setopt(rbce->curl, CURLOPT_CONNECT_TO, rbce->curl_connect_to);
     rbce->safety_mutation_seq++;
   } break;
 #endif
