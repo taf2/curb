@@ -1,8 +1,8 @@
 GEM
-  remote: http://rubygems.org/
+  remote: https://rubygems.org/
   specs:
-    addressable (2.8.0)
-      public_suffix (>= 2.0.2, < 5.0)
+    addressable (2.10.0)
+      public_suffix (>= 2.0.2, < 8.0)
     connection_pool (2.2.5)
     cookiejar (0.3.3)
     curb (1.0.0)

@@ -1,4 +1,4 @@
-source :rubygems
+source "https://rubygems.org"
 
 gem 'curb', '1.0.0'
 gem 'rmem'
