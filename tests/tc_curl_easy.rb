@@ -434,6 +434,7 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   end
 
   def test_perform_releases_failed_implicit_multi_without_follow_up_easy_perform
+    Curl::Easy.reset_thread_multi!
     Curl::Easy.flush_deferred_multi_closes
     assert_equal 0, Curl::Easy.deferred_multi_closes.length
 
@@ -446,6 +447,7 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   ensure
     easy.multi = nil if defined?(easy) && easy
     implicit_multi.close if defined?(implicit_multi) && implicit_multi
+    Curl::Easy.reset_thread_multi!
     Curl::Easy.flush_deferred_multi_closes
   end
 
@@ -555,28 +557,34 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     multi.close if defined?(multi) && multi
   end
 
-  def test_perform_restores_cached_implicit_multi_after_callback_error
+  def test_perform_discards_shared_implicit_multi_after_callback_error
     Curl::Multi.autoclose = false
+    Curl::Easy.reset_thread_multi!
 
+    seen_multis = []
     easy = Curl::Easy.new(TestServlet.url)
+    easy.on_complete { |c| seen_multis << c.multi }
     easy.perform
+    assert_nil easy.multi
+    assert_equal 1, seen_multis.length
 
-    cached_multi = easy.multi
     easy.on_complete { raise "complete blew up" }
-
     error = assert_raise(Curl::Err::AbortedByCallbackError) { easy.perform }
     assert_equal "complete blew up", error.message
-    assert_same cached_multi, easy.multi
-    assert_equal({}, cached_multi.requests)
+    assert_nil easy.multi
+    assert_equal({}, seen_multis.first.requests)
 
-    easy.on_complete { |_curl| }
+    # Next perform recovers cleanly on a fresh shared thread multi.
+    easy.on_complete { |c| seen_multis << c.multi }
     easy.perform
 
-    assert_same cached_multi, easy.multi
+    assert_nil easy.multi
+    assert_equal 2, seen_multis.length
+    assert_not_same seen_multis[0], seen_multis[1]
     assert_equal "GET", easy.body_str
   ensure
     easy.multi = nil if defined?(easy) && easy
-    cached_multi.close if defined?(cached_multi) && cached_multi
+    Curl::Easy.reset_thread_multi!
     Curl::Multi.autoclose = false
   end
 
@@ -593,21 +601,22 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_nil easy.multi
   end
 
-  def test_close_clears_cached_idle_easy_multi_reference
+  def test_implicit_perform_leaves_easy_multi_nil_and_reset_thread_multi_closes_pool
     Curl::Multi.autoclose = false
+    Curl::Easy.reset_thread_multi!
 
+    seen_multi = nil
     easy = Curl::Easy.new($TEST_URL)
+    easy.on_complete { |c| seen_multi = c.multi }
     easy.perform
 
-    cached_multi = easy.multi
-    assert_not_nil cached_multi
-    assert_equal({}, cached_multi.requests)
-
-    cached_multi.close
-
+    assert_not_nil seen_multi
     assert_nil easy.multi
+    assert_equal({}, seen_multi.requests)
+    assert_equal true, Curl::Easy.reset_thread_multi!
+    assert_equal false, Curl::Easy.reset_thread_multi!
   ensure
-    easy.multi = nil if defined?(easy) && easy
+    Curl::Easy.reset_thread_multi!
     Curl::Multi.autoclose = false
   end
 
@@ -655,23 +664,96 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_equal "body blew up", error.message
   end
 
-  def test_perform_preserves_implicit_multi_when_autoclose_is_disabled
+  def test_perform_shares_implicit_multi_pool_across_one_shot_requests
     Curl::Multi.autoclose = false
+    Curl::Easy.reset_thread_multi!
 
-    easy = Curl::Easy.new(TestServlet.url)
-    easy.perform
+    seen = []
+    e1 = Curl::Easy.new(TestServlet.url)
+    e1.on_complete { |c| seen << c.multi }
+    e1.perform
+    assert_nil e1.multi
 
-    first_multi = easy.multi
-    assert_not_nil first_multi
-    assert_equal({}, first_multi.requests)
+    e2 = Curl::Easy.new(TestServlet.url)
+    e2.on_complete { |c| seen << c.multi }
+    e2.perform
+    assert_nil e2.multi
 
-    easy.perform
-
-    assert_same first_multi, easy.multi
-    assert_equal "GET", easy.body_str
+    assert_equal 2, seen.length
+    assert_same seen[0], seen[1]
+    assert_equal "GET", e2.body_str
   ensure
-    easy.multi = nil if defined?(easy) && easy
-    first_multi.close if defined?(first_multi) && first_multi
+    Curl::Easy.reset_thread_multi!
+    Curl::Multi.autoclose = false
+  end
+
+  def test_perform_uses_private_multi_for_nested_perform_inside_callback
+    Curl::Multi.autoclose = false
+    Curl::Easy.reset_thread_multi!
+
+    outer_multi = nil
+    inner_multi = nil
+
+    outer = Curl::Easy.new(TestServlet.url)
+    outer.on_complete do |c|
+      outer_multi = c.multi
+      inner = Curl::Easy.new(TestServlet.url)
+      inner.on_complete { |ic| inner_multi = ic.multi }
+      inner.perform
+      assert_nil inner.multi
+      assert_equal "GET", inner.body_str
+    end
+    outer.perform
+
+    assert_not_nil outer_multi
+    assert_not_nil inner_multi
+    assert_not_same outer_multi, inner_multi
+    assert_nil outer.multi
+
+    # Shared pool remains healthy after nested perform completes.
+    after_multi = nil
+    follow = Curl::Easy.new(TestServlet.url)
+    follow.on_complete { |c| after_multi = c.multi }
+    follow.perform
+    assert_same outer_multi, after_multi
+  ensure
+    Curl::Easy.reset_thread_multi!
+    Curl::Multi.autoclose = false
+  end
+
+  def test_perform_discards_inherited_thread_multi_after_fork
+    omit('Process.fork is unavailable') unless Process.respond_to?(:fork)
+
+    Curl::Multi.autoclose = false
+    Curl::Easy.reset_thread_multi!
+
+    parent_multi_id = nil
+    e1 = Curl::Easy.new(TestServlet.url)
+    e1.on_complete { |c| parent_multi_id = c.multi.object_id }
+    e1.perform
+    assert_not_nil parent_multi_id
+
+    rd, wr = IO.pipe
+    pid = fork do
+      rd.close
+      child_multi_id = nil
+      ce = Curl::Easy.new(TestServlet.url)
+      ce.on_complete { |c| child_multi_id = c.multi.object_id }
+      ce.perform
+      wr.write("#{child_multi_id}:#{ce.body_str}")
+      wr.close
+      exit!(0)
+    end
+    wr.close
+    result = rd.read
+    rd.close
+    Process.wait(pid)
+
+    child_id_str, body = result.split(':', 2)
+    assert_equal "GET", body
+    assert_not_equal parent_multi_id, child_id_str.to_i
+  ensure
+    Curl::Easy.reset_thread_multi!
     Curl::Multi.autoclose = false
   end
 

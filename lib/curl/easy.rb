@@ -90,6 +90,51 @@ module Curl
           end
         end
       end
+
+      def checkout_implicit_multi
+        slot = Thread.current.thread_variable_get(:__curb_implicit_multi)
+        if slot && slot[:pid] != Process.pid
+          Thread.current.thread_variable_set(:__curb_implicit_multi, nil)
+          slot = nil
+        end
+
+        if slot && !slot[:in_use]
+          slot[:in_use] = true
+          return [slot[:multi], slot]
+        end
+
+        multi = Curl::Multi.new
+        if slot.nil?
+          slot = { multi: multi, pid: Process.pid, in_use: true }
+          Thread.current.thread_variable_set(:__curb_implicit_multi, slot)
+          [multi, slot]
+        else
+          # Nested perform while this thread's shared pool is active: use a
+          # private multi for the inner transfer and close it on completion.
+          [multi, nil]
+        end
+      end
+
+      def checkin_implicit_multi(slot, discard: false)
+        return unless slot
+
+        slot[:in_use] = false
+        if discard
+          current = Thread.current.thread_variable_get(:__curb_implicit_multi)
+          Thread.current.thread_variable_set(:__curb_implicit_multi, nil) if current.equal?(slot)
+        end
+      end
+
+      def reset_thread_multi!
+        slot = Thread.current.thread_variable_get(:__curb_implicit_multi)
+        return false unless slot
+
+        Thread.current.thread_variable_set(:__curb_implicit_multi, nil)
+        if slot[:pid] == Process.pid && !slot[:in_use]
+          release_deferred_multi_close(slot[:multi], nil)
+        end
+        true
+      end
     end
 
     at_exit do
@@ -356,40 +401,42 @@ module Curl
       if Curl.scheduler_active? && self.multi.nil?
         ret = Curl.perform_with_scheduler(self)
       else
-        multi = self.multi
-        created_multi = multi.nil?
+        explicit_multi = self.multi
+        implicit_slot = nil
         raised = false
 
-        if created_multi
-          multi = Curl::Multi.new
-          self.multi = multi
+        if explicit_multi
+          multi = explicit_multi
+        else
+          multi, implicit_slot = self.class.checkout_implicit_multi
         end
 
         begin
           multi.add(self)
           ret = multi.perform
-          multi.remove(self) if self.multi == multi
+          multi.remove(self) if self.multi.equal?(multi)
         rescue Exception
           raised = true
           raise
         ensure
-          if created_multi
-            if raised
-              unless self.class.release_deferred_multi_close(multi, self)
-                self.class.defer_multi_close(multi, self)
-              end
-              self.multi = nil if self.multi == multi
-            elsif Curl::Multi.autoclose
+          if explicit_multi
+            if Curl::Multi.autoclose
               multi.__send__(:_autoclose)
-              self.multi = nil if self.multi == multi
+              self.multi = nil if self.multi.equal?(multi)
             else
               self.multi = multi
             end
-          elsif Curl::Multi.autoclose
-            multi.__send__(:_autoclose)
-            self.multi = nil if self.multi == multi
           else
-            self.multi = multi
+            discard = raised || implicit_slot.nil?
+            if discard
+              unless self.class.release_deferred_multi_close(multi, self)
+                self.class.defer_multi_close(multi, self)
+              end
+            elsif Curl::Multi.autoclose
+              multi.__send__(:_autoclose)
+            end
+            self.multi = nil if self.multi.equal?(multi)
+            self.class.checkin_implicit_multi(implicit_slot, discard: raised)
           end
         end
       end
