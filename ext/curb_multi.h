@@ -9,6 +9,9 @@
 
 #include "curb.h"
 #include <curl/multi.h>
+#ifndef _WIN32
+#include <sys/types.h>
+#endif
 
 struct st_table;
 
@@ -17,6 +20,7 @@ typedef struct {
   int running;
   int ruby_io_callbacks; /* Attached easies with any Ruby I/O callback armed. */
   char closed;
+  char abandoned_after_fork;
   char perform_active;
   VALUE perform_thread; /* Owner while a drive loop may release the GVL. */
   char callback_active;
@@ -29,6 +33,10 @@ typedef struct {
    * so "attached after point X" is a comparison instead of a table snapshot.
    * Monotonic for the object's lifetime; never reset. */
   unsigned long attachment_sequence;
+#ifndef _WIN32
+  unsigned long fork_generation;
+  pid_t owner_pid;
+#endif
 } ruby_curl_multi;
 
 extern VALUE cCurlMulti;

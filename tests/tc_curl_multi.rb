@@ -1550,6 +1550,102 @@ class TestCurbCurlMulti < Test::Unit::TestCase
     assert_equal 100, (Curl::Multi.default_timeout = 100)
   end
 
+  def test_inherited_multi_close_gc_and_reuse_do_not_deadlock_after_fork
+    omit('fork not available on this platform') if NO_FORK || WINDOWS
+
+    multi = Curl::Multi.new
+    probe = Curl::Easy.new('http://curb-fork-test.invalid/')
+    probe.timeout_ms = 500
+    multi.add(probe)
+    begin
+      multi.perform
+    rescue Curl::Err::CurlError
+      # Expected DNS/timeout failure; only needed to warm libcurl's resolver pool.
+    ensure
+      multi.remove(probe) rescue nil
+      probe.close
+    end
+
+    # 1. Explicit close in a forked child must not deadlock on parent's CURLM*.
+    assert_forked_child_exits_cleanly('close inherited multi') do
+      multi.close
+    end
+
+    # 2. GC finalization in a forked child must not deadlock on parent's CURLM*.
+    assert_forked_child_exits_cleanly('GC inherited multi') do
+      multi = nil
+      GC.start(full_mark: true, immediate_sweep: true)
+    end
+
+    # 3. Reusing an inherited multi in a forked child reinitializes a fresh handle.
+    rd, wr = IO.pipe
+    assert_forked_child_exits_cleanly('reuse inherited multi') do
+      rd.close
+      child_easy = Curl::Easy.new(TestServlet.url)
+      multi.add(child_easy)
+      multi.perform
+      wr.write(child_easy.body_str)
+      wr.close
+      child_easy.close
+      multi.close
+    end
+    wr.close
+    child_body = rd.read
+    rd.close
+    assert_equal 'GET', child_body
+
+    # 4. Closing a multi with multiple attached easies inherited across fork.
+    e1 = Curl::Easy.new(TestServlet.url)
+    e2 = Curl::Easy.new(TestServlet.url)
+    multi.add(e1)
+    multi.add(e2)
+    begin
+      assert_forked_child_exits_cleanly('close inherited multi with attached easies') do
+        multi.close
+        e1.close
+        e2.close
+      end
+    ensure
+      multi.remove(e1) rescue nil
+      multi.remove(e2) rescue nil
+      e1.close
+      e2.close
+    end
+  ensure
+    multi.close if defined?(multi) && multi
+  end
+
+  def assert_forked_child_exits_cleanly(label, timeout: 10)
+    pid = fork do
+      begin
+        yield
+        exit!(0)
+      rescue Exception => e
+        warn("#{label}: #{e.class}: #{e.message}")
+        warn(e.backtrace.join("\n")) if e.backtrace
+        exit!(1)
+      end
+    end
+
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    status = nil
+    loop do
+      res = Process.waitpid2(pid, Process::WNOHANG)
+      if res
+        status = res[1]
+        break
+      end
+      if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        Process.kill('KILL', pid) rescue nil
+        Process.waitpid(pid) rescue nil
+        flunk("forked child hung during #{label} after #{timeout}s")
+      end
+      sleep 0.02
+    end
+
+    assert_predicate status, :success?, "forked child failed during #{label} (status=#{status.inspect})"
+  end
+
   def with_queue_refill_test_server(wait_fail_until_slow: false)
     port_socket = TCPServer.new('127.0.0.1', 0)
     port = port_socket.addr[1]

@@ -127,6 +127,7 @@ typedef struct {
   char buf_oom;
   char has_ruby_io_callbacks;
   char multi_counted_ruby_io_callbacks;
+  char abandoned_after_fork;
   unsigned int native_active;
   long forbid_reuse;
 

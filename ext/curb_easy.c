@@ -1946,7 +1946,22 @@ ruby_curl_easy *ruby_curl_easy_get_handle(VALUE self) {
   ruby_curl_easy *rbce;
   TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
   if (!rbce->curl) {
-    rb_raise(eCurlErrFailedInit, "Curl::Easy handle is not initialized");
+    if (rbce->abandoned_after_fork) {
+      CURLcode ecode;
+      rbce->curl = curl_easy_init();
+      if (!rbce->curl) {
+        rb_raise(eCurlErrFailedInit, "Failed to initialize easy handle");
+      }
+      rbce->abandoned_after_fork = 0;
+      curb_easy_apply_thread_defaults(rbce);
+      curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, rbce->err_buf);
+      ecode = curl_easy_setopt(rbce->curl, CURLOPT_PRIVATE, (void*)rbce);
+      if (ecode != CURLE_OK) {
+        raise_curl_easy_error_exception(ecode);
+      }
+    } else {
+      rb_raise(eCurlErrFailedInit, "Curl::Easy handle is not initialized");
+    }
   }
   ruby_curl_easy_check_access(rbce);
   return rbce;

@@ -724,6 +724,8 @@ have_constant 'curlmopt_timerfunction'
 # every libcurl socket under a fiber scheduler.
 have_header('sys/epoll.h') && have_func('epoll_create1', 'sys/epoll.h')
 have_header('sys/event.h') && have_func('kqueue', ['sys/types.h', 'sys/event.h'])
+have_header('unistd.h')
+have_header('pthread.h') && have_func('pthread_atfork', 'pthread.h')
 have_func('curl_easy_duphandle')
 
 # Optional: enable verbose socket-action debug logging.
