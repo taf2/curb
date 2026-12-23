@@ -1,4 +1,11 @@
 # ChangeLog
+## Unreleased
+
+* Reuse connections across one-shot requests on the same thread while keeping cookies, headers, and options separate. With implicit pooling, `easy.multi` now returns `nil` after the request.
+* Prevent deadlocks during cleanup or reuse of `Curl::Multi` handles inherited after `fork`.
+* Buffer responses in native memory and release Ruby’s GVL during `curl_multi_perform` when no Ruby I/O callbacks are set.
+* Speed up plain `Curl::Multi.get` requests, safe-mode checks, and processing of large header and option lists.
+
 ## 1.6.0
 * Behavior changes:
   * `Curl::Easy#ssl_verify_host = true` now maps to `2` (instead of `1`, which libcurl >= 7.28.1 rejects); integer `1` is promoted to `2`, invalid values (such as `256` or `-1`) now raise `ArgumentError` instead of silently truncating to `0`, and `CURLOPT_SSL_VERIFYHOST` errors are checked (while tolerating non-SSL libcurl builds).
