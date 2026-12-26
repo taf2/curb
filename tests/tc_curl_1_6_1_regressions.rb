@@ -387,9 +387,17 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     servers = Array.new(4) { start_server }
     finished = Queue.new
     release = Queue.new
+    # Overwrite stale C stack frames left below the thread's vm_exec_core frame
+    # so MRI's conservative stack scan (notably on Ruby 3.0/3.1) does not pin
+    # the last Curl::Easy returned by Curl.get while the thread sleeps in pop.
+    scrub_c_stack = lambda do |depth|
+      1.times { scrub_c_stack.call(depth - 1) } if depth > 0
+      nil
+    end
     threads = Array.new(10) do
       Thread.new do
-        servers.each { |server| Curl.get(server.url) }
+        servers.each { |server| Curl.get(server.url); nil }
+        scrub_c_stack.call(8)
         finished << true
         release.pop
       end
@@ -594,12 +602,12 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     output = assert_client_succeeds(<<-'RUBY', server.url)
       def open_socket_inodes
         return nil unless File.directory?('/proc/self/fd')
-        Dir.children('/proc/self/fd').filter_map do |fd|
+        Dir.children('/proc/self/fd').map do |fd|
           target = File.readlink("/proc/self/fd/#{fd}")
           target if target.start_with?('socket:[')
         rescue Errno::ENOENT, Errno::EACCES
           nil
-        end
+        end.compact
       end
 
       multi = Curl::Multi.new
