@@ -1646,6 +1646,16 @@ class TestCurbCurlMulti < Test::Unit::TestCase
     assert_predicate status, :success?, "forked child failed during #{label} (status=#{status.inspect})"
   end
 
+  def test_multi_get_plain_accepts_each_only_collection
+    urls = [TestServlet.url + '/methods', TestServlet.url + '/methods']
+    each_only = Object.new
+    each_only.define_singleton_method(:each) { |&blk| urls.each(&blk) }
+
+    bodies = []
+    Curl::Multi.get(each_only) { |easy| bodies << easy.body_str }
+    assert_equal ['GET', 'GET'], bodies
+  end
+
   def with_queue_refill_test_server(wait_fail_until_slow: false)
     port_socket = TCPServer.new('127.0.0.1', 0)
     port = port_socket.addr[1]

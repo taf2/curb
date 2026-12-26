@@ -43,7 +43,12 @@ module Curl
           raise ArgumentError, "max_connects must be a positive integer"
         end
 
-        queue = urls.is_a?(Array) ? urls.dup : urls.to_a
+        if urls.is_a?(Array)
+          queue = urls.dup
+        else
+          queue = []
+          urls.each { |url| queue << url }
+        end
         free_slots = max_connects
         m = Curl::Multi.new
 

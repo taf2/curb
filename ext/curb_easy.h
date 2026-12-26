@@ -127,12 +127,13 @@ typedef struct {
   char buf_oom;
   char has_ruby_io_callbacks;
   char multi_counted_ruby_io_callbacks;
-  char abandoned_after_fork;
+  char inherited_multi_attached;
   unsigned int native_active;
   long forbid_reuse;
 
   curb_native_buf body_buf;
   curb_native_buf header_buf;
+  size_t gc_accounted_bytes;
 
   struct curl_slist *curl_headers;
   struct curl_slist *curl_proxy_headers;
@@ -174,6 +175,7 @@ VALUE ruby_curl_easy_setup(ruby_curl_easy *rbce);
 VALUE ruby_curl_easy_cleanup(VALUE self, ruby_curl_easy *rbce);
 VALUE rb_curl_easy_take_callback_error(ruby_curl_easy *rbce);
 void rb_curl_easy_finalize_native_buffers(ruby_curl_easy *rbce);
+int rb_curl_easy_reclone_for_child(ruby_curl_easy *rbce, CURL **old_curl_out);
 
 void init_curb_easy();
 

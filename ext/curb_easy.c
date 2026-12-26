@@ -19,12 +19,11 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <strings.h>
 #else
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#endif
-#ifndef _WIN32
-#include <strings.h>
 #endif
 
 #if defined(HAVE_CURLOPT_OPENSOCKETFUNCTION) && defined(HAVE_CURLOPT_OPENSOCKETDATA)
@@ -896,6 +895,49 @@ static curl_socket_t curb_public_network_opensocket(void *clientp, curlsocktype 
 
   return sockfd;
 }
+
+/* Unified opensocket callback: enforces the public network policy when enabled
+ * and records every socket opened on the owning Curl::Multi (on POSIX) so a
+ * forked child can safely release inherited descriptors without sending TLS
+ * close_notify or protocol teardown frames over the parent's live sockets. */
+static curl_socket_t curb_opensocket_callback(void *clientp,
+                                              curlsocktype purpose,
+                                              struct curl_sockaddr *address) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)clientp;
+  curl_socket_t sockfd;
+
+  if (rbce && rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC) {
+    sockfd = curb_public_network_opensocket(clientp, purpose, address);
+  } else {
+    if (!address) {
+      return CURL_SOCKET_BAD;
+    }
+#if !defined(_WIN32) && defined(SOCK_CLOEXEC)
+    sockfd = socket(address->family, address->socktype | SOCK_CLOEXEC, address->protocol);
+    if (sockfd == CURL_SOCKET_BAD && errno == EINVAL) {
+      sockfd = socket(address->family, address->socktype, address->protocol);
+    }
+#else
+    sockfd = socket(address->family, address->socktype, address->protocol);
+#endif
+  }
+
+#ifndef _WIN32
+  if (sockfd != CURL_SOCKET_BAD) {
+#if !defined(SOCK_CLOEXEC) && defined(FD_CLOEXEC)
+    int flags = fcntl((int)sockfd, F_GETFD, 0);
+    if (flags >= 0) {
+      fcntl((int)sockfd, F_SETFD, flags | FD_CLOEXEC);
+    }
+#endif
+    if (rbce && rbce->attached_multi) {
+      rb_curl_multi_track_socket((ruby_curl_multi *)rbce->attached_multi, (int)sockfd);
+    }
+  }
+#endif
+
+  return sockfd;
+}
 #endif
 
 static VALUE make_aborted_jump_exception(VALUE unused) {
@@ -943,6 +985,35 @@ static void curb_native_buf_free(curb_native_buf *buf) {
   }
 }
 
+/* Report native response buffer memory changes to Ruby's GC so discarded
+ * Curl::Easy handles with unread bodies trigger collection. Must only be
+ * called with the GVL held (never from GVL-free write callbacks). */
+static void curb_easy_sync_gc_memory(ruby_curl_easy *rbce) {
+#ifdef HAVE_RB_GC_ADJUST_MEMORY_USAGE
+  size_t current;
+  ssize_t delta;
+
+  if (!rbce) {
+    return;
+  }
+  current = rbce->body_buf.cap + rbce->header_buf.cap;
+  if (current == rbce->gc_accounted_bytes) {
+    return;
+  }
+  if (current > rbce->gc_accounted_bytes) {
+    size_t diff = current - rbce->gc_accounted_bytes;
+    delta = diff > (size_t)SSIZE_MAX ? SSIZE_MAX : (ssize_t)diff;
+  } else {
+    size_t diff = rbce->gc_accounted_bytes - current;
+    delta = diff > (size_t)SSIZE_MAX ? -SSIZE_MAX : -(ssize_t)diff;
+  }
+  rbce->gc_accounted_bytes = current;
+  rb_gc_adjust_memory_usage(delta);
+#else
+  (void)rbce;
+#endif
+}
+
 void rb_curl_easy_finalize_native_buffers(ruby_curl_easy *rbce) {
   if (!rbce) {
     return;
@@ -978,6 +1049,8 @@ void rb_curl_easy_finalize_native_buffers(ruby_curl_easy *rbce) {
       }
     }
   }
+
+  curb_easy_sync_gc_memory(rbce);
 }
 
 VALUE rb_curl_easy_take_callback_error(ruby_curl_easy *rbce) {
@@ -1813,6 +1886,8 @@ static FILE *ruby_curl_easy_dup_stderr_file(int fd) {
 }
 
 static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
+  int inherited_attached = 0;
+
   if (!rbce) {
     return;
   }
@@ -1823,6 +1898,7 @@ static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
    * sides maintain and clear on teardown. */
   if (rbce->attached_multi) {
     ruby_curl_multi *rbcm = (ruby_curl_multi *)rbce->attached_multi;
+    inherited_attached = !rb_curl_multi_same_process(rbcm);
     rbce->attached_multi = NULL;
     rbce->multi = Qnil;
     if (rb_curl_multi_detach_easy(rbcm, rbce) != CURLM_OK) {
@@ -1832,6 +1908,10 @@ static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
     }
   } else {
     rbce->multi = Qnil;
+  }
+  if (rbce->inherited_multi_attached) {
+    inherited_attached = 1;
+    rbce->inherited_multi_attached = 0;
   }
 
   ruby_curl_easy_clear_headers_list(rbce);
@@ -1843,6 +1923,7 @@ static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
   curb_clear_network_allowed_hosts(rbce);
   curb_native_buf_free(&rbce->body_buf);
   curb_native_buf_free(&rbce->header_buf);
+  curb_easy_sync_gc_memory(rbce);
   rbce->body_buf_active = 0;
   rbce->header_buf_active = 0;
   rbce->body_materialized = 0;
@@ -1855,21 +1936,29 @@ static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
   rbce->multi_counted_ruby_io_callbacks = 0;
 
   if (rbce->curl) {
-    /* disable any progress or debug events */
-    curl_easy_setopt(rbce->curl, CURLOPT_WRITEFUNCTION, NULL);
-    curl_easy_setopt(rbce->curl, CURLOPT_WRITEDATA, NULL);
-    curl_easy_setopt(rbce->curl, CURLOPT_HEADERFUNCTION, NULL);
-    curl_easy_setopt(rbce->curl, CURLOPT_HEADERDATA, NULL);
-    curl_easy_setopt(rbce->curl, CURLOPT_DEBUGFUNCTION, NULL);
-    curl_easy_setopt(rbce->curl, CURLOPT_DEBUGDATA, NULL);
-    curl_easy_setopt(rbce->curl, CURLOPT_VERBOSE, 0);
+    if (!inherited_attached) {
+      /* disable any progress or debug events */
+      curl_easy_setopt(rbce->curl, CURLOPT_WRITEFUNCTION, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_WRITEDATA, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_HEADERFUNCTION, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_HEADERDATA, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_DEBUGFUNCTION, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_DEBUGDATA, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_VERBOSE, 0);
 #ifdef HAVE_CURLOPT_XFERINFOFUNCTION
-    curl_easy_setopt(rbce->curl, CURLOPT_XFERINFOFUNCTION, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_XFERINFOFUNCTION, NULL);
 #else
-    curl_easy_setopt(rbce->curl, CURLOPT_PROGRESSFUNCTION, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_PROGRESSFUNCTION, NULL);
 #endif
-    curl_easy_setopt(rbce->curl, CURLOPT_NOPROGRESS, 1);
-    curl_easy_cleanup(rbce->curl);
+      curl_easy_setopt(rbce->curl, CURLOPT_NOPROGRESS, 1);
+#ifdef CURB_HAVE_OPENSOCKET_NETWORK_POLICY
+      curl_easy_setopt(rbce->curl, CURLOPT_OPENSOCKETFUNCTION, NULL);
+      curl_easy_setopt(rbce->curl, CURLOPT_OPENSOCKETDATA, NULL);
+#endif
+      curl_easy_cleanup(rbce->curl);
+    } else {
+      rb_curl_multi_abandon_inherited_ptr(rbce->curl);
+    }
     rbce->curl = NULL;
   }
   /* After cleanup: libcurl may log while closing connections. */
@@ -1941,29 +2030,66 @@ static void ruby_curl_easy_check_idle(ruby_curl_easy *rbce) {
   }
 }
 
+/* Replace rbce->curl with a fresh, unattached curl_easy_duphandle() copy in a
+ * forked child so the easy handle can be re-attached or reused without calling
+ * curl_multi_remove_handle() on the parent's inherited CURLM*. When
+ * old_curl_out is non-NULL, ownership of the old CURL* is returned to the
+ * caller (which can clean it up after neutering inherited sockets); otherwise
+ * it is retained on the abandoned list. */
+int rb_curl_easy_reclone_for_child(ruby_curl_easy *rbce, CURL **old_curl_out) {
+  CURL *old_curl;
+  CURL *new_curl;
+  CURLcode ecode;
+
+  if (old_curl_out) {
+    *old_curl_out = NULL;
+  }
+  if (!rbce || !rbce->curl) {
+    if (rbce) {
+      rbce->inherited_multi_attached = 0;
+    }
+    return 1;
+  }
+
+  old_curl = rbce->curl;
+#ifdef HAVE_CURL_EASY_DUPHANDLE
+  new_curl = curl_easy_duphandle(old_curl);
+  if (!new_curl) {
+    return 0;
+  }
+  curl_easy_setopt(new_curl, CURLOPT_ERRORBUFFER, rbce->err_buf);
+  ecode = curl_easy_setopt(new_curl, CURLOPT_PRIVATE, (void *)rbce);
+  if (ecode != CURLE_OK) {
+    curl_easy_cleanup(new_curl);
+    return 0;
+  }
+  rbce->curl = new_curl;
+  rbce->inherited_multi_attached = 0;
+  if (old_curl_out) {
+    *old_curl_out = old_curl;
+  } else {
+    rb_curl_multi_abandon_inherited_ptr(old_curl);
+  }
+  return 1;
+#else
+  (void)old_curl;
+  (void)new_curl;
+  (void)ecode;
+  return 0;
+#endif
+}
+
 /* Public entry points must not pass an uninitialized handle to libcurl. */
 ruby_curl_easy *ruby_curl_easy_get_handle(VALUE self) {
   ruby_curl_easy *rbce;
   TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
   if (!rbce->curl) {
-    if (rbce->abandoned_after_fork) {
-      CURLcode ecode;
-      rbce->curl = curl_easy_init();
-      if (!rbce->curl) {
-        rb_raise(eCurlErrFailedInit, "Failed to initialize easy handle");
-      }
-      rbce->abandoned_after_fork = 0;
-      curb_easy_apply_thread_defaults(rbce);
-      curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, rbce->err_buf);
-      ecode = curl_easy_setopt(rbce->curl, CURLOPT_PRIVATE, (void*)rbce);
-      if (ecode != CURLE_OK) {
-        raise_curl_easy_error_exception(ecode);
-      }
-    } else {
-      rb_raise(eCurlErrFailedInit, "Curl::Easy handle is not initialized");
-    }
+    rb_raise(eCurlErrFailedInit, "Curl::Easy handle is not initialized");
   }
   ruby_curl_easy_check_access(rbce);
+  if (rbce->inherited_multi_attached && !rb_curl_easy_reclone_for_child(rbce, NULL)) {
+    rb_raise(eCurlErrFailedInit, "Failed to detach inherited Curl::Easy handle after fork");
+  }
   return rbce;
 }
 
@@ -2023,6 +2149,7 @@ static void ruby_curl_easy_zero(VALUE self, ruby_curl_easy *rbce) {
   rbce->buf_oom = 0;
   rbce->has_ruby_io_callbacks = 0;
   rbce->multi_counted_ruby_io_callbacks = 0;
+  rbce->inherited_multi_attached = 0;
   rbce->attached_multi = NULL;
   /* Callers that may hold a stream close it before zeroing. */
   rbce->stderr_file = NULL;
@@ -2275,6 +2402,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   newrbce->header_buf.data = NULL;
   newrbce->header_buf.len = 0;
   newrbce->header_buf.cap = 0;
+  newrbce->gc_accounted_bytes = 0;
   newrbce->body_buf_active = 0;
   newrbce->header_buf_active = 0;
   newrbce->body_materialized = 0;
@@ -2284,6 +2412,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
   newrbce->body_limit_exceeded = 0;
   newrbce->buf_oom = 0;
   newrbce->multi_counted_ruby_io_callbacks = 0;
+  newrbce->inherited_multi_attached = 0;
   newrbce->stderr_file = NULL;
 
   /* now deep copy */
@@ -2401,6 +2530,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
       newrbce->header_buf.cap = rbce->header_buf.len;
     }
   }
+  curb_easy_sync_gc_memory(newrbce);
 
   if (newrbce->opts != Qnil) {
     VALUE upload = rb_hash_aref(newrbce->opts, sym_upload);
@@ -2499,6 +2629,15 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
 
   ruby_curl_easy_check_idle(rbce);
   ruby_curl_easy_detach(self, rbce);
+  if (rbce->inherited_multi_attached) {
+    CURL *fresh = curl_easy_init();
+    if (!fresh) {
+      rb_raise(eCurlErrFailedInit, "Failed to initialize easy handle");
+    }
+    rb_curl_multi_abandon_inherited_ptr(rbce->curl);
+    rbce->curl = fresh;
+    rbce->inherited_multi_attached = 0;
+  }
 
   opts_dup = rb_funcall(rbce->opts, idDup, 0);
   if (rbce->body_buf_active && !rbce->body_materialized) {
@@ -2518,6 +2657,7 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
   curb_clear_network_allowed_hosts(rbce);
   curb_native_buf_free(&rbce->body_buf);
   curb_native_buf_free(&rbce->header_buf);
+  curb_easy_sync_gc_memory(rbce);
   curl_easy_reset(rbce->curl);
   /* reset restored libcurl's default stderr, so ours is unused now. */
   ruby_curl_easy_close_stderr_file(rbce);
@@ -3066,6 +3206,10 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
 #ifdef HAVE_CURLOPT_SEEKDATA
   curl_easy_setopt(curl, CURLOPT_SEEKDATA, rbce);
 #endif
+  rbce->has_ruby_io_callbacks = 1;
+  if (rbce->attached_multi) {
+    rb_curl_multi_sync_easy_callbacks((ruby_curl_multi *)rbce->attached_multi, rbce);
+  }
 
   if (!NIL_P(infile_size)) {
 #ifdef HAVE_CURLOPT_INFILESIZE_LARGE
@@ -5000,7 +5144,7 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     if (!rbce->network_allowed_cidr_rules_set && !NIL_P(rb_hash_aref(rbce->opts, sym_allowed_cidrs))) {
       curb_prepare_network_allowed_cidr_rules(rbce);
     }
-    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, curb_public_network_opensocket);
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, curb_opensocket_callback);
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, rbce);
 #ifdef HAVE_CURLOPT_FRESH_CONNECT
     curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
@@ -5015,8 +5159,13 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 #endif
   } else {
     curb_clear_network_allowed_cidr_rules(rbce);
+#ifndef _WIN32
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, curb_opensocket_callback);
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, rbce);
+#else
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, NULL);
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, NULL);
+#endif
 #ifdef HAVE_CURLOPT_FRESH_CONNECT
     curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 0L);
 #endif
@@ -5151,6 +5300,7 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, (curl_write_callback)&default_header_handler);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, rbce);
   }
+  curb_easy_sync_gc_memory(rbce);
 
   /* encoding */
   {
@@ -5194,7 +5344,8 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 
   rbce->has_ruby_io_callbacks =
     (!NIL_P(body_proc) || !NIL_P(header_proc) || !NIL_P(progress_proc) ||
-     !NIL_P(debug_proc) || !NIL_P(rb_hash_aref(rbce->opts, sym_upload))) ? 1 : 0;
+     !NIL_P(debug_proc) || !NIL_P(rb_hash_aref(rbce->opts, sym_upload)) ||
+     rbce->body_ruby_fallback || rbce->header_ruby_fallback) ? 1 : 0;
   if (rbce->attached_multi) {
     rb_curl_multi_sync_easy_callbacks((ruby_curl_multi *)rbce->attached_multi, rbce);
   }
@@ -5617,6 +5768,8 @@ VALUE ruby_curl_easy_cleanup( VALUE self, ruby_curl_easy *rbce ) {
     curl_easy_setopt(curl, CURLOPT_INFILESIZE, 0);
   }
 
+  curb_easy_sync_gc_memory(rbce);
+
   // set values on cleanup to nil
   //rb_easy_del("multi");
 
@@ -6034,8 +6187,7 @@ static VALUE curb_materialize_native_buf(ruby_curl_easy *rbce,
                                          char *active_flag,
                                          char *materialized_flag,
                                          char *ruby_fallback_flag,
-                                         VALUE opt_key,
-                                         size_t reuse_max) {
+                                         VALUE opt_key) {
   if (*active_flag && !*materialized_flag) {
     VALUE str;
     if (buf->len > (size_t)LONG_MAX) {
@@ -6044,17 +6196,20 @@ static VALUE curb_materialize_native_buf(ruby_curl_easy *rbce,
     str = rb_str_new(buf->data ? buf->data : "", (long)buf->len);
     rb_hash_aset(rbce->opts, opt_key, str);
     *materialized_flag = 1;
-    if (buf->cap > reuse_max) {
-      curb_native_buf_free(buf);
-    } else {
-      buf->len = 0;
-    }
-    /* If accessed mid-transfer (only possible from a Ruby callback where GVL
-     * is held), route subsequent default writes for this transfer directly to
-     * the materialized Ruby String so live growth and FrozenError semantics
-     * match legacy behavior. */
-    if (rb_curl_multi_easy_performing(rbce)) {
+    /* Free the native buffer immediately after copying so kept Curl::Easy
+     * handles do not hold both the Ruby String and a duplicate C buffer. */
+    curb_native_buf_free(buf);
+    curb_easy_sync_gc_memory(rbce);
+    /* If accessed while attached to a multi (before or during perform), route
+     * subsequent default writes for this transfer directly to the materialized
+     * Ruby String so live growth and FrozenError semantics match legacy
+     * behavior, and ensure the multi keeps the GVL held while driving libcurl. */
+    if (rbce->attached_multi || rb_curl_multi_easy_performing(rbce)) {
       *ruby_fallback_flag = 1;
+      rbce->has_ruby_io_callbacks = 1;
+      if (rbce->attached_multi) {
+        rb_curl_multi_sync_easy_callbacks((ruby_curl_multi *)rbce->attached_multi, rbce);
+      }
     }
     return str;
   }
@@ -6072,7 +6227,7 @@ static VALUE ruby_curl_easy_body_str_get(VALUE self) {
   return curb_materialize_native_buf(rbce, &rbce->body_buf,
                                      &rbce->body_buf_active, &rbce->body_materialized,
                                      &rbce->body_ruby_fallback,
-                                     sym_body_data, CURB_NATIVE_BUF_REUSE_BODY_MAX);
+                                     sym_body_data);
 }
 
 /*
@@ -6130,7 +6285,7 @@ static VALUE ruby_curl_easy_header_str_get(VALUE self) {
   return curb_materialize_native_buf(rbce, &rbce->header_buf,
                                      &rbce->header_buf_active, &rbce->header_materialized,
                                      &rbce->header_ruby_fallback,
-                                     sym_header_data, CURB_NATIVE_BUF_REUSE_HEADER_MAX);
+                                     sym_header_data);
 }
 
 

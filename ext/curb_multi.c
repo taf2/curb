@@ -29,9 +29,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #ifdef HAVE_UNISTD_H
+#include <unistd.h>
+#else
 #include <unistd.h>
 #endif
 #ifdef HAVE_PTHREAD_ATFORK
@@ -99,6 +102,103 @@ static void *curb_multi_poll_without_gvl(void *p) {
  * after the poll returned only makes the next poll return early once. */
 static void curb_multi_poll_ubf(void *handle) {
   curl_multi_wakeup((CURLM *)handle);
+}
+
+/* Combined off-GVL driver for pure-C transfers (rbcm->ruby_io_callbacks == 0).
+ * Running curl_multi_perform + curl_multi_poll together inside one
+ * rb_thread_call_without_gvl call avoids reacquiring the GVL between sending
+ * a request, polling for the reply, and reading the response (which otherwise
+ * incurs up to three 100ms thread time slices beside a CPU-bound Ruby thread).
+ */
+struct multi_drive_gvl_args {
+  CURLM *handle;
+  int *still_running;
+  int active_count;
+  long default_timeout_ms;
+  int single_step; /* 1 when a block is given: do at most one poll+perform */
+  int poll_first;  /* 1 when entering from the loop (poll then perform) */
+  volatile int unblocked;
+  CURLMcode code;
+};
+
+static int curb_multi_drive_unblocked(struct multi_drive_gvl_args *args) {
+#if defined(__ATOMIC_ACQUIRE)
+  return __atomic_load_n(&args->unblocked, __ATOMIC_ACQUIRE);
+#else
+  return args->unblocked;
+#endif
+}
+
+static void curb_multi_drive_ubf(void *p) {
+  struct multi_drive_gvl_args *args = (struct multi_drive_gvl_args *)p;
+#if defined(__ATOMIC_RELEASE)
+  __atomic_store_n(&args->unblocked, 1, __ATOMIC_RELEASE);
+#else
+  args->unblocked = 1;
+#endif
+  curl_multi_wakeup(args->handle);
+}
+
+static void *curb_multi_drive_without_gvl(void *p) {
+  struct multi_drive_gvl_args *args = (struct multi_drive_gvl_args *)p;
+  CURLMcode mcode = CURLM_OK;
+  int first = 1;
+
+  for (;;) {
+    if (!first || !args->poll_first) {
+      do {
+        mcode = curl_multi_perform(args->handle, args->still_running);
+      } while (mcode == CURLM_CALL_MULTI_PERFORM);
+      if (mcode != CURLM_OK) {
+        args->code = mcode;
+        return NULL;
+      }
+      if (*args->still_running == 0 || *args->still_running < args->active_count) {
+        args->code = CURLM_OK;
+        return NULL;
+      }
+      if (args->single_step || curb_multi_drive_unblocked(args)) {
+        args->code = CURLM_OK;
+        return NULL;
+      }
+    }
+    first = 0;
+
+    if (curb_multi_drive_unblocked(args)) {
+      args->code = CURLM_OK;
+      return NULL;
+    }
+
+    long timeout_ms = -1;
+#ifdef HAVE_CURL_MULTI_TIMEOUT
+    mcode = curl_multi_timeout(args->handle, &timeout_ms);
+    if (mcode != CURLM_OK) {
+      args->code = mcode;
+      return NULL;
+    }
+#endif
+    if (timeout_ms == 0) {
+      continue;
+    }
+    if (timeout_ms < 0 || timeout_ms > args->default_timeout_ms) {
+      timeout_ms = args->default_timeout_ms;
+    }
+
+    {
+      int numfds = 0;
+      int wait_ms = timeout_ms > INT_MAX ? INT_MAX : (int)timeout_ms;
+      mcode = curl_multi_poll(args->handle, NULL, 0, wait_ms, &numfds);
+      if (mcode != CURLM_OK) {
+        args->code = mcode;
+        return NULL;
+      }
+    }
+
+    if (curb_multi_drive_unblocked(args)) {
+      args->code = CURLM_OK;
+      return NULL;
+    }
+  }
 }
 #endif
 
@@ -444,11 +544,16 @@ static VALUE rb_curl_mutli_handle_complete_protected(VALUE argp) {
  * builds (8.x with Curl_thrdpool) keep background resolver worker threads and
  * condition variables on the multi handle; those threads do not survive fork(),
  * causing curl_multi_cleanup() in the child to deadlock indefinitely in
- * Curl_thrdpool_destroy() / pthread_cond_wait().
+ * Curl_thrdpool_destroy() / pthread_cond_wait(), and closing pooled TLS
+ * connections would send TLS close_notify on sockets shared with the parent.
  *
  * When pthread_atfork() is available, hot paths compare a single static
  * generation counter with zero syscalls; cold paths (close/free/init/detach)
  * also verify getpid() so raw syscall forks are covered too.
+ *
+ * Inherited TCP/TLS connection sockets tracked via CURLOPT_OPENSOCKETFUNCTION
+ * are verified via fstat() (S_ISSOCK, st_dev, st_ino) and closed directly via
+ * close() so prefork workers do not retain parent connection descriptors.
  */
 static volatile unsigned long curb_fork_generation = 1;
 
@@ -465,6 +570,7 @@ typedef struct curb_abandoned_handle_node {
 } curb_abandoned_handle_node;
 
 static curb_abandoned_handle_node *curb_abandoned_fork_handles = NULL;
+#endif
 
 /*
  * Keep pointers to abandoned pre-fork libcurl handles reachable from a static
@@ -472,7 +578,8 @@ static curb_abandoned_handle_node *curb_abandoned_fork_handles = NULL;
  * --show-leak-kinds=definite) classify them as still-reachable rather than
  * definitely lost.
  */
-static void curb_retain_abandoned_fork_handle(void *ptr) {
+void rb_curl_multi_abandon_inherited_ptr(void *ptr) {
+#ifndef _WIN32
   curb_abandoned_handle_node *node;
   if (!ptr) {
     return;
@@ -482,7 +589,16 @@ static void curb_retain_abandoned_fork_handle(void *ptr) {
     return;
   }
   node->ptr = ptr;
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__ATOMIC_ACQ_REL)
+  {
+    curb_abandoned_handle_node *head =
+      __atomic_load_n(&curb_abandoned_fork_handles, __ATOMIC_RELAXED);
+    do {
+      node->next = head;
+    } while (!__atomic_compare_exchange_n(&curb_abandoned_fork_handles, &head, node, 1,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+  }
+#elif defined(__GNUC__) || defined(__clang__)
   for (;;) {
     curb_abandoned_handle_node *head = curb_abandoned_fork_handles;
     node->next = head;
@@ -494,8 +610,12 @@ static void curb_retain_abandoned_fork_handle(void *ptr) {
   node->next = curb_abandoned_fork_handles;
   curb_abandoned_fork_handles = node;
 #endif
+#else
+  (void)ptr;
+#endif
 }
 
+#ifndef _WIN32
 static inline int curb_multi_inherited_fast(const ruby_curl_multi *rbcm) {
   if (!rbcm || !rbcm->handle) {
     return 0;
@@ -519,66 +639,92 @@ static int curb_multi_inherited_strict(const ruby_curl_multi *rbcm) {
   return rbcm->owner_pid != 0 && rbcm->owner_pid != getpid();
 }
 
-static int detach_easy_entry_no_curl(st_data_t key, st_data_t val, st_data_t arg) {
-  ruby_curl_multi *rbcm = (ruby_curl_multi *)arg;
-  ruby_curl_easy *rbce = (ruby_curl_easy *)key;
-  (void)val;
+/* Pure-C (GVL-free safe) socket tracking for fork-safe descriptor cleanup.
+ * Each socket opened by an easy handle on this multi is recorded with its
+ * (st_dev, st_ino) from fstat() so a forked child can verify the descriptor
+ * still refers to the exact inherited socket before closing it. */
+void rb_curl_multi_track_socket(ruby_curl_multi *rbcm, int sockfd) {
+  struct stat st;
+  size_t i;
 
-  if (!rbce) {
-    return ST_CONTINUE;
+  if (!rbcm || sockfd < 0) {
+    return;
   }
-
-  /* An easy still attached to a pre-fork CURLM* retains an internal libcurl
-   * pointer to that CURLM*. Abandon rbce->curl without curl_easy_cleanup() so
-   * libcurl cannot invoke curl_multi_remove_handle() on the dead multi. */
-  if (rbce->curl) {
-    curb_retain_abandoned_fork_handle(rbce->curl);
-    rbce->curl = NULL;
-    rbce->abandoned_after_fork = 1;
-  }
-
-  if (rbce->attached_multi == rbcm) {
-    rbce->attached_multi = NULL;
-  }
-  rbce->multi_counted_ruby_io_callbacks = 0;
-  rbce->multi = Qnil;
-
-  return ST_CONTINUE;
-}
-
-static void rb_curl_multi_abandon_inherited_handle(ruby_curl_multi *rbcm) {
-  if (!rbcm) {
+  if (fstat(sockfd, &st) != 0 || !S_ISSOCK(st.st_mode)) {
     return;
   }
 
-  if (rbcm->attached) {
-    st_table *attached = rbcm->attached;
-    rbcm->attached = NULL;
-    st_foreach(attached, detach_easy_entry_no_curl, (st_data_t)rbcm);
-    st_free_table(attached);
+  for (i = 0; i < rbcm->tracked_sockets_len; i++) {
+    if (rbcm->tracked_sockets[i].fd == sockfd) {
+      rbcm->tracked_sockets[i].dev = st.st_dev;
+      rbcm->tracked_sockets[i].ino = st.st_ino;
+      return;
+    }
   }
 
-  if (rbcm->socket_io_cache) {
-    st_free_table(rbcm->socket_io_cache);
-    rbcm->socket_io_cache = NULL;
+  if (rbcm->tracked_sockets_len == rbcm->tracked_sockets_cap) {
+    /* Compact out sockets libcurl already closed before growing the array. */
+    size_t write_idx = 0;
+    for (i = 0; i < rbcm->tracked_sockets_len; i++) {
+      struct stat cur;
+      curb_tracked_socket *entry = &rbcm->tracked_sockets[i];
+      if (fstat(entry->fd, &cur) == 0 && S_ISSOCK(cur.st_mode) &&
+          cur.st_dev == entry->dev && cur.st_ino == entry->ino) {
+        if (write_idx != i) {
+          rbcm->tracked_sockets[write_idx] = *entry;
+        }
+        write_idx++;
+      }
+    }
+    rbcm->tracked_sockets_len = write_idx;
   }
-  rbcm->socket_poller_io = Qnil;
 
-  if (rbcm->handle) {
-    curb_retain_abandoned_fork_handle(rbcm->handle);
-    rbcm->handle = NULL;
+  if (rbcm->tracked_sockets_len == rbcm->tracked_sockets_cap) {
+    size_t new_cap = rbcm->tracked_sockets_cap ? rbcm->tracked_sockets_cap * 2 : 8;
+    curb_tracked_socket *grown = (curb_tracked_socket *)realloc(
+      rbcm->tracked_sockets, new_cap * sizeof(curb_tracked_socket)
+    );
+    if (!grown) {
+      return;
+    }
+    rbcm->tracked_sockets = grown;
+    rbcm->tracked_sockets_cap = new_cap;
   }
 
-  rbcm->active = 0;
-  rbcm->running = 0;
-  rbcm->ruby_io_callbacks = 0;
-  rbcm->perform_active = 0;
-  rbcm->perform_thread = Qnil;
-  rbcm->callback_active = 0;
-  rbcm->allow_close_during_perform = 0;
-  rbcm->abandoned_after_fork = 1;
-  rbcm->fork_generation = 0;
-  rbcm->owner_pid = 0;
+  rbcm->tracked_sockets[rbcm->tracked_sockets_len].fd = sockfd;
+  rbcm->tracked_sockets[rbcm->tracked_sockets_len].dev = st.st_dev;
+  rbcm->tracked_sockets[rbcm->tracked_sockets_len].ino = st.st_ino;
+  rbcm->tracked_sockets_len++;
+}
+
+static void curb_multi_close_tracked_sockets(ruby_curl_multi *rbcm) {
+  size_t i;
+  if (!rbcm) {
+    return;
+  }
+  for (i = 0; i < rbcm->tracked_sockets_len; i++) {
+    curb_tracked_socket *entry = &rbcm->tracked_sockets[i];
+    struct stat st;
+    if (entry->fd >= 0 &&
+        fstat(entry->fd, &st) == 0 &&
+        S_ISSOCK(st.st_mode) &&
+        st.st_dev == entry->dev &&
+        st.st_ino == entry->ino) {
+      close(entry->fd);
+    }
+  }
+  rbcm->tracked_sockets_len = 0;
+}
+
+static void curb_multi_free_tracked_sockets(ruby_curl_multi *rbcm) {
+  if (rbcm && rbcm->tracked_sockets) {
+    free(rbcm->tracked_sockets);
+    rbcm->tracked_sockets = NULL;
+  }
+  if (rbcm) {
+    rbcm->tracked_sockets_len = 0;
+    rbcm->tracked_sockets_cap = 0;
+  }
 }
 #else
 static inline int curb_multi_inherited_fast(const ruby_curl_multi *rbcm) {
@@ -590,29 +736,14 @@ static inline int curb_multi_inherited_strict(const ruby_curl_multi *rbcm) {
   (void)rbcm;
   return 0;
 }
-
-static void rb_curl_multi_abandon_inherited_handle(ruby_curl_multi *rbcm) {
-  (void)rbcm;
-}
 #endif
 
-static void ruby_curl_multi_reset_inherited_ruby_state(VALUE self, ruby_curl_multi *rbcm) {
-  VALUE requests, signatures;
-
-  rb_curl_multi_abandon_inherited_handle(rbcm);
-
-  requests = rb_ivar_get(self, id_requests_ivar);
-  if (RB_TYPE_P(requests, T_HASH)) {
-    rb_hash_clear(requests);
+int rb_curl_multi_same_process(void *rbcm_ptr) {
+  ruby_curl_multi *rbcm = (ruby_curl_multi *)rbcm_ptr;
+  if (!rbcm) {
+    return 1;
   }
-  if (rb_ivar_defined(self, id_native_safety_signatures_ivar)) {
-    signatures = rb_ivar_get(self, id_native_safety_signatures_ivar);
-    if (RB_TYPE_P(signatures, T_HASH)) {
-      rb_hash_clear(signatures);
-    }
-  }
-  clear_multi_deferred_exception_if_any(self);
-  clear_multi_deferred_exception_source_id_if_any(self);
+  return !curb_multi_inherited_strict(rbcm);
 }
 
 static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg) {
@@ -625,7 +756,11 @@ static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg) {
   }
 
   if (rbcm && rbcm->handle && rbce->curl) {
-    curl_multi_remove_handle(rbcm->handle, rbce->curl);
+    if (rb_curl_multi_same_process(rbcm)) {
+      curl_multi_remove_handle(rbcm->handle, rbce->curl);
+    } else {
+      rbce->inherited_multi_attached = 1;
+    }
   }
 
   if (rbce->attached_multi == rbcm) {
@@ -691,11 +826,6 @@ CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
     return CURLM_OK;
   }
 
-  if (curb_multi_inherited_strict(rbcm)) {
-    rb_curl_multi_abandon_inherited_handle(rbcm);
-    return CURLM_OK;
-  }
-
   key = (st_data_t)rbce;
   if (!st_lookup(rbcm->attached, key, NULL)) {
     if (rbce->attached_multi == rbcm) {
@@ -706,9 +836,13 @@ CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
   }
 
   if (rbcm->handle && rbce->curl) {
-    CURLMcode result = curl_multi_remove_handle(rbcm->handle, rbce->curl);
-    if (result != CURLM_OK) {
-      return result;
+    if (rb_curl_multi_same_process(rbcm)) {
+      CURLMcode result = curl_multi_remove_handle(rbcm->handle, rbce->curl);
+      if (result != CURLM_OK) {
+        return result;
+      }
+    } else {
+      rbce->inherited_multi_attached = 1;
     }
   }
 
@@ -822,12 +956,6 @@ static void curl_multi_free(void *ptr) {
     return;
   }
 
-  if (curb_multi_inherited_strict(rbcm)) {
-    rb_curl_multi_abandon_inherited_handle(rbcm);
-    xfree(rbcm);
-    return;
-  }
-
   rb_curl_multi_detach_all(rbcm);
 
   if (rbcm->socket_io_cache) {
@@ -837,16 +965,34 @@ static void curl_multi_free(void *ptr) {
   rbcm->socket_poller_io = Qnil;
 
   if (rbcm->handle) {
-    curl_multi_cleanup(rbcm->handle);
+    if (rb_curl_multi_same_process(rbcm)) {
+      curl_multi_cleanup(rbcm->handle);
+    } else {
+#ifndef _WIN32
+      curb_multi_close_tracked_sockets(rbcm);
+#endif
+      rb_curl_multi_abandon_inherited_ptr(rbcm->handle);
+    }
     rbcm->handle = NULL;
   }
+#ifndef _WIN32
+  curb_multi_free_tracked_sockets(rbcm);
+#endif
 
   xfree(rbcm);
 }
 
 static size_t curl_multi_memsize(const void *ptr) {
-  (void)ptr;
-  return sizeof(ruby_curl_multi);
+  const ruby_curl_multi *rbcm = (const ruby_curl_multi *)ptr;
+  size_t size = sizeof(ruby_curl_multi);
+#ifndef _WIN32
+  if (rbcm) {
+    size += rbcm->tracked_sockets_cap * sizeof(curb_tracked_socket);
+  }
+#else
+  (void)rbcm;
+#endif
+  return size;
 }
 
 const rb_data_type_t ruby_curl_multi_data_type = {
@@ -869,24 +1015,51 @@ const rb_data_type_t ruby_curl_multi_data_type = {
 #endif
 };
 
+static void ruby_curl_multi_reapply_options(ruby_curl_multi *rbcm) {
+  if (!rbcm || !rbcm->handle) {
+    return;
+  }
+#ifdef HAVE_CURLMOPT_MAXCONNECTS
+  if (rbcm->max_connects_set) {
+    curl_multi_setopt(rbcm->handle, CURLMOPT_MAXCONNECTS, rbcm->max_connects);
+  }
+#endif
+#ifdef HAVE_CURLMOPT_MAX_HOST_CONNECTIONS
+  if (rbcm->max_host_connections_set) {
+    curl_multi_setopt(rbcm->handle, CURLMOPT_MAX_HOST_CONNECTIONS, rbcm->max_host_connections);
+  }
+#endif
+#ifdef HAVE_CURLMOPT_PIPELINING
+  if (rbcm->pipeline_set) {
+    curl_multi_setopt(rbcm->handle, CURLMOPT_PIPELINING, rbcm->pipeline);
+  }
+#endif
+}
+
 static void ruby_curl_multi_init(ruby_curl_multi *rbcm) {
   CURLM *new_handle;
   st_table *new_attached;
 
   /* Detach and clean up any prior handle before re-initializing. */
-  if (curb_multi_inherited_strict(rbcm)) {
-    rb_curl_multi_abandon_inherited_handle(rbcm);
-  } else {
-    if (rbcm->attached) {
-      rb_curl_multi_detach_all(rbcm);
-    }
-    rbcm->active = 0;
-    rbcm->running = 0;
-    if (rbcm->handle) {
-      curl_multi_cleanup(rbcm->handle);
-      rbcm->handle = NULL;
-    }
+  if (rbcm->attached) {
+    rb_curl_multi_detach_all(rbcm);
   }
+  rbcm->active = 0;
+  rbcm->running = 0;
+  if (rbcm->handle) {
+    if (rb_curl_multi_same_process(rbcm)) {
+      curl_multi_cleanup(rbcm->handle);
+    } else {
+#ifndef _WIN32
+      curb_multi_close_tracked_sockets(rbcm);
+#endif
+      rb_curl_multi_abandon_inherited_ptr(rbcm->handle);
+    }
+    rbcm->handle = NULL;
+  }
+#ifndef _WIN32
+  rbcm->tracked_sockets_len = 0;
+#endif
 
   new_handle = curl_multi_init();
   if (!new_handle) {
@@ -905,7 +1078,6 @@ static void ruby_curl_multi_init(ruby_curl_multi *rbcm) {
   rbcm->running = 0;
   rbcm->ruby_io_callbacks = 0;
   rbcm->closed = 0;
-  rbcm->abandoned_after_fork = 0;
   rbcm->perform_active = 0;
   rbcm->perform_thread = Qnil;
   rbcm->callback_active = 0;
@@ -917,16 +1089,120 @@ static void ruby_curl_multi_init(ruby_curl_multi *rbcm) {
 #endif
 }
 
-static void ruby_curl_multi_ensure_handle(VALUE self, ruby_curl_multi *rbcm) {
-  if (curb_multi_inherited_fast(rbcm)) {
-    ruby_curl_multi_reset_inherited_ruby_state(self, rbcm);
+struct reattach_forked_easies_ctx {
+  CURLM *new_handle;
+  int reclone_failed;
+  CURLMcode add_error;
+};
+
+static int mark_inherited_attached_i(st_data_t key, st_data_t val, st_data_t arg) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)key;
+  (void)val;
+  (void)arg;
+  if (rbce) {
+    rbce->inherited_multi_attached = 1;
   }
+  return ST_CONTINUE;
+}
+
+static int reattach_forked_easy_i(st_data_t key, st_data_t val, st_data_t arg) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)key;
+  struct reattach_forked_easies_ctx *ctx = (struct reattach_forked_easies_ctx *)arg;
+  CURLMcode mcode;
+  (void)val;
+
+  if (!rbce || !rbce->curl) {
+    return ST_CONTINUE;
+  }
+  if (!rb_curl_easy_reclone_for_child(rbce, NULL)) {
+    ctx->reclone_failed = 1;
+    return ST_STOP;
+  }
+  mcode = curl_multi_add_handle(ctx->new_handle, rbce->curl);
+  if (mcode != CURLM_OK && mcode != CURLM_CALL_MULTI_PERFORM) {
+    ctx->add_error = mcode;
+    return ST_STOP;
+  }
+  return ST_CONTINUE;
+}
+
+static int rollback_reattached_easy_i(st_data_t key, st_data_t val, st_data_t arg) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)key;
+  CURLM *new_handle = (CURLM *)arg;
+  (void)val;
+  if (rbce && rbce->curl && !rbce->inherited_multi_attached) {
+    curl_multi_remove_handle(new_handle, rbce->curl);
+  }
+  return ST_CONTINUE;
+}
+
+static void ruby_curl_multi_reinit_after_fork(ruby_curl_multi *rbcm) {
+  CURLM *old_handle = rbcm->handle;
+  CURLM *new_handle;
+
+  new_handle = curl_multi_init();
+  if (!new_handle) {
+    rb_raise(mCurlErrFailedInit, "Failed to initialize multi handle");
+  }
+
+  if (rbcm->attached && rbcm->attached->num_entries > 0) {
+    struct reattach_forked_easies_ctx ctx = { new_handle, 0, CURLM_OK };
+    st_foreach(rbcm->attached, mark_inherited_attached_i, (st_data_t)0);
+    st_foreach(rbcm->attached, reattach_forked_easy_i, (st_data_t)&ctx);
+    if (ctx.reclone_failed || ctx.add_error != CURLM_OK) {
+      st_foreach(rbcm->attached, rollback_reattached_easy_i, (st_data_t)new_handle);
+      curl_multi_cleanup(new_handle);
+      if (ctx.reclone_failed) {
+        rb_raise(eCurlErrFailedInit, "Failed to duplicate inherited Curl::Easy handles after fork");
+      }
+      raise_curl_multi_error_exception(ctx.add_error);
+    }
+  }
+
+#ifndef _WIN32
+  curb_multi_close_tracked_sockets(rbcm);
+#endif
+  rb_curl_multi_abandon_inherited_ptr(old_handle);
+
+  if (rbcm->socket_io_cache) {
+    st_free_table(rbcm->socket_io_cache);
+    rbcm->socket_io_cache = NULL;
+  }
+  rbcm->socket_poller_io = Qnil;
+
+  rbcm->handle = new_handle;
+#ifndef _WIN32
+  rbcm->fork_generation = curb_fork_generation;
+  rbcm->owner_pid = getpid();
+#endif
+  if (!rbcm->attached) {
+    rbcm->attached = st_init_numtable();
+    if (!rbcm->attached) {
+      curl_multi_cleanup(new_handle);
+      rbcm->handle = NULL;
+      rb_raise(rb_eNoMemError, "Failed to allocate multi attachment table");
+    }
+  }
+  ruby_curl_multi_reapply_options(rbcm);
+}
+
+static void ruby_curl_multi_ensure_handle(VALUE self, ruby_curl_multi *rbcm) {
+  (void)self;
   ruby_curl_multi_check_thread(rbcm);
+  if (rbcm->handle && curb_multi_inherited_fast(rbcm)) {
+    /* Inherited across fork(): never call curl_multi_cleanup() on the parent's
+     * CURLM* (avoids Curl_thrdpool_destroy() deadlocks and TLS close_notify);
+     * close tracked sockets directly, open a fresh multi for this child, and
+     * reclone/reattach any easies that were already queued on it. */
+    ruby_curl_multi_reinit_after_fork(rbcm);
+    return;
+  }
   if (!rbcm->handle) {
     if (rbcm->closed) {
       raise_curl_multi_error_exception(CURLM_BAD_HANDLE);
     }
     ruby_curl_multi_init(rbcm);
+    ruby_curl_multi_reapply_options(rbcm);
   }
 }
 
@@ -955,7 +1231,10 @@ static VALUE ruby_curl_multi_initialize(VALUE self) {
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
 
   if (curb_multi_inherited_strict(rbcm)) {
-    rb_curl_multi_abandon_inherited_handle(rbcm);
+    rbcm->perform_active = 0;
+    rbcm->perform_thread = Qnil;
+    rbcm->callback_active = 0;
+    rbcm->allow_close_during_perform = 0;
   }
 
   if (rbcm->perform_active) {
@@ -968,6 +1247,9 @@ static VALUE ruby_curl_multi_initialize(VALUE self) {
   if (RB_TYPE_P(signatures, T_HASH)) rb_hash_clear(signatures);
   clear_multi_deferred_exception_if_any(self);
   clear_multi_deferred_exception_source_id_if_any(self);
+  rbcm->max_connects_set = 0;
+  rbcm->max_host_connections_set = 0;
+  rbcm->pipeline_set = 0;
   ruby_curl_multi_init(rbcm);
 
   /*
@@ -1055,11 +1337,14 @@ VALUE ruby_curl_multi_get_autoclose(VALUE klass) {
 static VALUE ruby_curl_multi_max_connects(VALUE self, VALUE count) {
 #ifdef HAVE_CURLMOPT_MAXCONNECTS
   ruby_curl_multi *rbcm;
+  long value = NUM2LONG(count);
 
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
   ruby_curl_multi_ensure_handle(self, rbcm);
 
-  curl_multi_setopt(rbcm->handle, CURLMOPT_MAXCONNECTS, NUM2LONG(count));
+  curl_multi_setopt(rbcm->handle, CURLMOPT_MAXCONNECTS, value);
+  rbcm->max_connects = value;
+  rbcm->max_connects_set = 1;
 #endif
 
   return count;
@@ -1075,11 +1360,14 @@ static VALUE ruby_curl_multi_max_connects(VALUE self, VALUE count) {
 static VALUE ruby_curl_multi_max_host_connections(VALUE self, VALUE count) {
 #ifdef HAVE_CURLMOPT_MAX_HOST_CONNECTIONS
   ruby_curl_multi *rbcm;
+  long value = NUM2LONG(count);
 
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
   ruby_curl_multi_ensure_handle(self, rbcm);
 
-  curl_multi_setopt(rbcm->handle, CURLMOPT_MAX_HOST_CONNECTIONS, NUM2LONG(count));
+  curl_multi_setopt(rbcm->handle, CURLMOPT_MAX_HOST_CONNECTIONS, value);
+  rbcm->max_host_connections = value;
+  rbcm->max_host_connections_set = 1;
 #endif
 
   return count;
@@ -1114,6 +1402,8 @@ static VALUE ruby_curl_multi_pipeline(VALUE self, VALUE method) {
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
   ruby_curl_multi_ensure_handle(self, rbcm);
   curl_multi_setopt(rbcm->handle, CURLMOPT_PIPELINING, value);
+  rbcm->pipeline = value;
+  rbcm->pipeline_set = 1;
 #endif
   return method;
 }
@@ -1222,14 +1512,6 @@ VALUE ruby_curl_multi_remove(VALUE self, VALUE rb_easy_handle) {
 
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
 
-  if (curb_multi_inherited_fast(rbcm)) {
-    rb_curl_multi_abandon_inherited_handle(rbcm);
-    return self;
-  }
-  if (rbcm->abandoned_after_fork && !rbcm->handle) {
-    return self;
-  }
-
   ruby_curl_multi_check_thread(rbcm);
   rb_curl_multi_remove(rbcm, rb_easy_handle);
 
@@ -1249,6 +1531,11 @@ static void rb_curl_multi_remove(ruby_curl_multi *rbcm, VALUE easy) {
     return;
   }
 
+  if (curb_multi_inherited_strict(rbcm)) {
+    /* Inherited across fork(): close tracked sockets, abandon parent's CURLM*,
+     * and reclone attached easies onto a fresh child CURLM* before removing. */
+    ruby_curl_multi_reinit_after_fork(rbcm);
+  }
   result = curl_multi_remove_handle(rbcm->handle, rbce->curl);
   if (result != 0) {
     raise_curl_multi_error_exception(result);
@@ -2857,8 +3144,30 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
   default_timeout_ms = curb_multi_default_timeout();
   timeout_milliseconds = default_timeout_ms;
 
-  // Run curl_multi_perform for the first time to get the ball rolling
-  rb_curl_multi_run( self, rbcm, &(rbcm->running) );
+#if defined(CURB_USE_MULTI_POLL)
+  if (rbcm->ruby_io_callbacks == 0 && block == Qnil) {
+    /* Drive perform + poll in a single GVL-free call until at least one
+     * transfer completes or a Ruby interrupt wakes us. */
+    struct multi_drive_gvl_args drive_args;
+    drive_args.handle = rbcm->handle;
+    drive_args.still_running = &(rbcm->running);
+    drive_args.active_count = rbcm->active;
+    drive_args.default_timeout_ms = default_timeout_ms;
+    drive_args.single_step = 0;
+    drive_args.poll_first = 0;
+    drive_args.unblocked = 0;
+    drive_args.code = CURLM_OK;
+    rb_thread_call_without_gvl(curb_multi_drive_without_gvl, &drive_args,
+                               curb_multi_drive_ubf, &drive_args);
+    if (drive_args.code != CURLM_OK) {
+      raise_curl_multi_error_exception(drive_args.code);
+    }
+  } else
+#endif
+  {
+    // Run curl_multi_perform for the first time to get the ball rolling
+    rb_curl_multi_run( self, rbcm, &(rbcm->running) );
+  }
 
   // Check the easy handles for new messages one more time before yielding
   // control to passed ruby block.
@@ -2874,6 +3183,27 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
 
   do {
     while (rbcm->running) {
+#if defined(CURB_USE_MULTI_POLL)
+      if (rbcm->ruby_io_callbacks == 0) {
+        struct multi_drive_gvl_args drive_args;
+        drive_args.handle = rbcm->handle;
+        drive_args.still_running = &(rbcm->running);
+        drive_args.active_count = rbcm->active;
+        drive_args.default_timeout_ms = default_timeout_ms;
+        drive_args.single_step = (block != Qnil) ? 1 : 0;
+        drive_args.poll_first = (block != Qnil) ? 1 : 0;
+        drive_args.unblocked = 0;
+        drive_args.code = CURLM_OK;
+        rb_thread_call_without_gvl(curb_multi_drive_without_gvl, &drive_args,
+                                   curb_multi_drive_ubf, &drive_args);
+        if (drive_args.code != CURLM_OK) {
+          raise_curl_multi_error_exception(drive_args.code);
+        }
+        rb_curl_multi_read_info(self, rbcm->handle);
+        rb_curl_multi_yield_if_given(self, block);
+        continue;
+      }
+#endif
 #ifdef HAVE_CURL_MULTI_TIMEOUT
       /* get the curl suggested time out */
       mcode = curl_multi_timeout(rbcm->handle, &timeout_milliseconds);
@@ -3099,7 +3429,10 @@ static VALUE ruby_curl_multi_with_perform_guard(int argc, VALUE *argv, VALUE sel
 
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
   if (curb_multi_inherited_fast(rbcm)) {
-    ruby_curl_multi_reset_inherited_ruby_state(self, rbcm);
+    rbcm->perform_active = 0;
+    rbcm->perform_thread = Qnil;
+    rbcm->callback_active = 0;
+    rbcm->allow_close_during_perform = 0;
   }
   if (rbcm->perform_active) {
     rb_raise(rb_eRuntimeError, "Cannot recursively perform an active Curl::Multi handle");
@@ -3167,11 +3500,10 @@ VALUE ruby_curl_multi_close(VALUE self) {
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
 
   if (curb_multi_inherited_strict(rbcm)) {
-    rb_curl_multi_abandon_inherited_handle(rbcm);
-    rbcm->abandoned_after_fork = 0;
-    clear_multi_deferred_exception_if_any(self);
-    clear_multi_deferred_exception_source_id_if_any(self);
-    return self;
+    rbcm->perform_active = 0;
+    rbcm->perform_thread = Qnil;
+    rbcm->callback_active = 0;
+    rbcm->allow_close_during_perform = 0;
   }
 
   ruby_curl_multi_check_thread(rbcm);
@@ -3182,13 +3514,22 @@ VALUE ruby_curl_multi_close(VALUE self) {
   rb_curl_multi_detach_all(rbcm);
 
   if (rbcm->handle) {
-    curl_multi_cleanup(rbcm->handle);
+    if (rb_curl_multi_same_process(rbcm)) {
+      curl_multi_cleanup(rbcm->handle);
+    } else {
+#ifndef _WIN32
+      curb_multi_close_tracked_sockets(rbcm);
+#endif
+      rb_curl_multi_abandon_inherited_ptr(rbcm->handle);
+    }
     rbcm->handle = NULL;
   }
+#ifndef _WIN32
+  curb_multi_free_tracked_sockets(rbcm);
+#endif
 
   rbcm->active = 0;
   rbcm->running = 0;
-  rbcm->abandoned_after_fork = 0;
   clear_multi_deferred_exception_if_any(self);
   clear_multi_deferred_exception_source_id_if_any(self);
   return self;
