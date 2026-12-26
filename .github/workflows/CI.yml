@@ -29,9 +29,10 @@ jobs:
           - '3.3'
           - '3.4'
           - '4.0'
+          - '4.1'
         include:
           - os: macos-latest
-            ruby: '4.0'
+            ruby: '4.1'
           - os: windows-latest
             ruby: '3.4'
     runs-on: ${{ matrix.os }}
