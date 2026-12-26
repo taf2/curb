@@ -660,6 +660,85 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     end
   end
 
+  # If the child lowers RLIMIT_NOFILE below an inherited socket descriptor
+  # (while still leaving room to open /dev/null), dup2() fails with EBADF. The
+  # child must fall back to closing the inherited socket and abandoning the
+  # handle instead of running curl_multi_cleanup() on the parent's TLS socket.
+  def test_child_dup2_failure_does_not_close_the_parents_tls_connection
+    omit('Process.fork is unavailable') if NO_FORK
+    omit('RLIMIT_NOFILE is unavailable') unless Process.const_defined?(:RLIMIT_NOFILE)
+    server = start_server(ssl_context: self_signed_context)
+
+    output = assert_client_succeeds(<<-'RUBY', server.url)
+      def open_socket_map
+        return {} unless File.directory?('/proc/self/fd')
+        Dir.children('/proc/self/fd').each_with_object({}) do |fd, map|
+          target = File.readlink("/proc/self/fd/#{fd}")
+          map[fd.to_i] = target if target.start_with?('socket:[')
+        rescue Errno::ENOENT, Errno::EACCES
+          nil
+        end
+      end
+
+      multi = Curl::Multi.new
+      fetch = lambda do
+        easy = Curl::Easy.new(ARGV[0])
+        easy.ssl_verify_peer = false
+        easy.ssl_verify_host = 0
+        multi.add(easy)
+        multi.perform
+        body = easy.body_str
+        easy.close
+        body
+      end
+
+      # Push the TLS socket onto a higher descriptor number, then free the low
+      # slots so open("/dev/null") succeeds in the child while dup2() onto the
+      # high socket fd fails with EBADF once RLIMIT_NOFILE is lowered.
+      spacers = Array.new(32) { File.open('/dev/null') }
+      before_sockets = open_socket_map
+      before = fetch.call
+      after_sockets = open_socket_map
+      new_sockets = after_sockets.reject { |fd, _| before_sockets.key?(fd) }
+      high_fd = new_sockets.keys.max
+      spacers.each(&:close)
+
+      abort "expected new socket fd >= 20, got #{new_sockets.inspect}" if high_fd && high_fd < 20
+      soft_limit = high_fd || 20
+      _, hard_limit = Process.getrlimit(Process::RLIMIT_NOFILE)
+
+      rd, wr = IO.pipe
+      pid = fork do
+        rd.close
+        Process.setrlimit(Process::RLIMIT_NOFILE, soft_limit, hard_limit)
+        multi.close
+        GC.start
+        child_sockets = open_socket_map
+        retained = (child_sockets.values & new_sockets.values).length
+        wr.write("retained=#{retained}\n")
+        wr.close
+        exit
+      end
+      wr.close
+      child_out = rd.read
+      rd.close
+      _, st = Process.wait2(pid)
+      abort "child failed: #{st}" unless st.success?
+
+      sleep 0.15
+      after = fetch.call
+      multi.close
+      puts "#{child_out.strip} connections=#{before},#{after}"
+    RUBY
+
+    assert_equal '1,1', output[/connections=(\S+)/, 1],
+                 "parent had to reconnect after child dup2() failed: #{output}"
+    if File.directory?('/proc/self/fd')
+      assert_equal 0, output[/retained=(\d+)/, 1].to_i,
+                   "child retained inherited socket after dup2() failure: #{output}"
+    end
+  end
+
   # Curl::Multi.get's plain fast path must accept any collection implementing
   # #each, not only objects implementing #to_a.
   def test_multi_get_accepts_each_only_collection
