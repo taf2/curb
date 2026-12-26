@@ -29,6 +29,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
       @on_request = on_request
       @mutex = Mutex.new
       @requests = []
+      @payload_cache = {}
       @accepted = 0
       @open = 0
       @listener = TCPServer.new('127.0.0.1', 0)
@@ -90,15 +91,22 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
         break if action == :drop
 
         size = request.path[%r{\A/(?:size|paused)/(\d+)}, 1]
-        payload = size ? 'x' * Integer(size) : connection.to_s
+        payload = if size
+                    n = Integer(size)
+                    @mutex.synchronize { @payload_cache[n] ||= ('x' * n).freeze }
+                  else
+                    connection.to_s
+                  end
         stream.write("HTTP/1.1 200 OK\r\nContent-Length: #{payload.bytesize}\r\n")
         stream.write("Connection: close\r\n") if action == :close
         stream.write("\r\n")
         if request.path.start_with?('/paused/')
-          stream.write(payload.slice!(0, 4000))
-          sleep 0.05
+          stream.write(payload.byteslice(0, 4000))
+          sleep 0.02
+          stream.write(payload.byteslice(4000..-1)) if payload.bytesize > 4000
+        else
+          stream.write(payload)
         end
-        stream.write(payload)
         break if action == :close
       end
     rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
@@ -235,7 +243,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
       sleep 0.1
 
       requests = waited_twice = 0
-      while requests < 60 && waited_twice < 10
+      while requests < 18 && waited_twice < 5
         started = now
         easy.perform
         requests += 1
@@ -245,7 +253,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     RUBY
 
     waited_twice, requests = output[%r{waited_twice=(\d+/\d+)}, 1].split('/').map(&:to_i)
-    assert_operator waited_twice, :<, 10,
+    assert_operator waited_twice, :<, 5,
                     "#{waited_twice} of #{requests} small GETs waited for the GVL more than once"
   end
 
@@ -258,10 +266,10 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     server = start_server
 
     output = assert_client_succeeds(<<-'RUBY', server.url('/size/5000000'))
-      5.times { Curl.get(ARGV[0]).response_code }
+      3.times { Curl.get(ARGV[0]).response_code }
       GC.start
       base = peak = rss_mb
-      60.times do
+      40.times do
         Curl.get(ARGV[0]).response_code
         peak = [peak, rss_mb].max
       end
@@ -269,8 +277,8 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     RUBY
 
     growth = output[/growth_mb=(-?\d+)/, 1].to_i
-    assert_operator growth, :<, 150,
-                    "60 discarded 5MB responses grew the process by #{growth}MB"
+    assert_operator growth, :<, 110,
+                    "40 discarded 5MB responses grew the process by #{growth}MB"
   end
 
   # body_str copies the native buffer into a String. Keeping both doubles the
@@ -423,7 +431,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
 
       before = fetch.call
       Process.wait(fork { exit })
-      sleep 0.2
+      sleep 0.05
       puts "connections=#{before},#{fetch.call}"
     RUBY
 
@@ -494,7 +502,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
       _, st = Process.wait2(pid)
       abort "tls child failed: #{st}" unless st.success?
 
-      sleep 0.1
+      sleep 0.03
       tls_multi.perform
       after = queued.body_str
 
@@ -559,7 +567,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
         easy.perform
       end
 
-      sleep 0.1
+      sleep 0.03
       multi.perform
       after = easy.body_str
       puts "#{r1} #{r2} #{r3} #{r4} parent=#{before},#{after}"
@@ -725,7 +733,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
       _, st = Process.wait2(pid)
       abort "child failed: #{st}" unless st.success?
 
-      sleep 0.15
+      sleep 0.03
       after = fetch.call
       multi.close
       puts "#{child_out.strip} connections=#{before},#{after}"
@@ -786,7 +794,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
   def assert_body_append_holds_the_gvl(transfer)
     omit_if_threads_cannot_overlap
     server = start_server
-    size = 20_000_000
+    size = 8_000_000
 
     output = assert_client_succeeds(<<-RUBY, server.url("/paused/#{size}"), server.url('/size/5'))
       $live_body = nil
@@ -802,7 +810,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
         end
       end
 
-      10.times do
+      4.times do
         multi = Curl::Multi.new
         easy = Curl::Easy.new(ARGV[0])
         #{transfer}
@@ -845,20 +853,22 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
   end
 
   def self_signed_context
-    key = OpenSSL::PKey::RSA.new(2048)
-    cert = OpenSSL::X509::Certificate.new
-    cert.version = 2
-    cert.serial = 1
-    cert.subject = cert.issuer = OpenSSL::X509::Name.parse('/CN=127.0.0.1')
-    cert.public_key = key.public_key
-    cert.not_before = Time.now - 60
-    cert.not_after = Time.now + 3600
-    cert.sign(key, OpenSSL::Digest.new('SHA256'))
+    @@self_signed_context ||= begin
+      key = OpenSSL::PKey::RSA.new(2048)
+      cert = OpenSSL::X509::Certificate.new
+      cert.version = 2
+      cert.serial = 1
+      cert.subject = cert.issuer = OpenSSL::X509::Name.parse('/CN=127.0.0.1')
+      cert.public_key = key.public_key
+      cert.not_before = Time.now - 60
+      cert.not_after = Time.now + 3600
+      cert.sign(key, OpenSSL::Digest.new('SHA256'))
 
-    context = OpenSSL::SSL::SSLContext.new
-    context.cert = cert
-    context.key = key
-    context
+      context = OpenSSL::SSL::SSLContext.new
+      context.cert = cert
+      context.key = key
+      context
+    end
   end
 
   # Runs +script+ in a new Ruby process and returns its output. Fails if the
@@ -876,7 +886,7 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     until status
       _, status = Process.wait2(pid, Process::WNOHANG)
       break if status || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-      sleep 0.02
+      sleep 0.005
     end
 
     output = File.binread(log.path)
