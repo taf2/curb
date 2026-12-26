@@ -1,10 +1,17 @@
 # ChangeLog
-## Unreleased
-
-* Reuse connections across one-shot requests on the same thread while keeping cookies, headers, and options separate. With implicit pooling, `easy.multi` now returns `nil` after the request.
-* Prevent deadlocks during cleanup or reuse of `Curl::Multi` handles inherited after `fork`.
-* Buffer responses in native memory and release Ruby’s GVL during `curl_multi_perform` when no Ruby I/O callbacks are set.
-* Speed up plain `Curl::Multi.get` requests, safe-mode checks, and processing of large header and option lists.
+## 1.6.1
+* Performance optimizations:
+  * Accumulate default response bodies and headers in pre-sized native C buffers (`Content-Length` preallocation and excess-capacity trimming on unknown-length responses) with lazy Ruby `String` materialization on `body_str`/`header_str`, immediate release of the native buffer once materialized (preventing retained `Curl::Easy` handles from holding bodies twice), and `rb_gc_adjust_memory_usage` reporting so discarded handles with unread bodies trigger GC promptly.
+  * Release the Ruby GVL during pure-C multi transfers by coalescing `curl_multi_perform` and `curl_multi_poll` into a single GVL-free drive loop (with `curl_multi_wakeup` unblocking for `Thread#raise`, `Thread#kill`, and signals), improving multi-threaded throughput (~2× on small GETs) while keeping small requests to a single GVL wait beside CPU-bound threads. Automatically keep the GVL held whenever any attached easy has Ruby I/O callbacks armed, including `put_data=` set after `Curl::Multi#add` and mid-transfer `body_str`/`header_str` reads.
+  * Eliminate redundant safe-mode re-application, O(N²) allowlist deduplication, and repeated allowlist copying by caching applied safety state per `Curl::Easy` and `Curl::Multi` via monotonic generation/version counters, preserving compiled native host/CIDR rules across transfer cleanup, and using O(N) hash deduplication for large allowlists.
+  * Eliminate quadratic `curl_slist` construction across HTTP headers, proxy headers, manual `Cookie` headers, FTP commands, `resolve`, `connect_to`, and list duplication using O(1) tail-pointer appends.
+  * Add a lightweight `Curl::Multi.get` fast path for plain GET requests without `easy_options`, avoiding per-URL option hash allocation and callback lookups while preserving support for both `Array` and `#each`-only collections.
+* Fork safety for `Curl::Multi` and `Curl::Easy`:
+  * Track fork boundaries via `pthread_atfork()` / PID checks so inherited `CURLM*` handles are never passed to `curl_multi_cleanup()` in forked children — preventing deadlocks in libcurl 8.x's `Curl_thrdpool_destroy()` (notably on macOS and threaded-resolver builds) as well as preventing TLS `close_notify` on sockets shared with the parent.
+  * Track per-multi opened sockets via `CURLOPT_OPENSOCKETFUNCTION` with `(st_dev, st_ino)` verification and close verified inherited TCP/TLS descriptors directly via `close()` when a forked child closes, collects, or reinitializes an inherited multi, so prefork workers do not retain parent connection descriptors (including under lowered `RLIMIT_NOFILE`).
+  * Reclone pre-attached easy handles via `curl_easy_duphandle()` when a forked child performs, removes, closes, or resets them, preventing silently dropped transfers or `MultiAddedAlready` errors.
+* CI & tests:
+  * Add Ruby 4.1 to the CI matrix (Ubuntu and macOS), add a composite apt-install action for CI reliability, and add regression coverage in `tests/tc_curl_1_6_1_regressions.rb` and `tests/tc_curl_multi.rb`.
 
 ## 1.6.0
 * Behavior changes:
