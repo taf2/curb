@@ -986,7 +986,8 @@ static size_t curl_multi_memsize(const void *ptr) {
   const ruby_curl_multi *rbcm = (const ruby_curl_multi *)ptr;
   size_t size = sizeof(ruby_curl_multi);
 #ifndef _WIN32
-  if (rbcm) {
+  /* The opensocket callback may resize this array without the GVL. */
+  if (rbcm && !rbcm->perform_active) {
     size += rbcm->tracked_sockets_cap * sizeof(curb_tracked_socket);
   }
 #else

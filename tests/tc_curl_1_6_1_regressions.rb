@@ -768,6 +768,47 @@ class TestCurbCurl161Regressions < Test::Unit::TestCase
     assert_equal [10, 20], sizes.sort
   end
 
+  # ObjectSpace.memsize_of may inspect a Curl::Easy or Curl::Multi from another
+  # Ruby thread while libcurl grows response buffers or tracked socket arrays
+  # without the GVL. Verify concurrent inspection is safe and post-perform
+  # memsize still accounts for the unread native response buffer.
+  def test_memsize_of_during_concurrent_gvl_free_transfer
+    require 'objspace'
+    server = start_server
+    multi = Curl::Multi.new
+    easy = Curl::Easy.new(server.url('/paused/200000'))
+    multi.add(easy)
+
+    started = Queue.new
+    stop = false
+    samples = 0
+    inspector = Thread.new do
+      until stop
+        es = ObjectSpace.memsize_of(easy)
+        ms = ObjectSpace.memsize_of(multi)
+        raise "unexpected memsize: easy=#{es} multi=#{ms}" unless es > 0 && ms > 0
+        samples += 1
+        started << true if samples == 1
+        Thread.pass
+      end
+    end
+    started.pop
+
+    begin
+      multi.perform
+    ensure
+      stop = true
+      inspector.join
+    end
+
+    assert_operator samples, :>, 0
+    assert_operator ObjectSpace.memsize_of(easy), :>=, 200_000
+    assert_equal 200_000, easy.body_str.bytesize
+    assert_operator ObjectSpace.memsize_of(easy), :<, 200_000
+  ensure
+    multi.close if multi
+  end
+
   private
 
   def start_server(**options, &on_request)

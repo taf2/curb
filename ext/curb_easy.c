@@ -1986,7 +1986,12 @@ static size_t curl_easy_memsize(const void *ptr) {
   size_t size = sizeof(ruby_curl_easy);
   /* Note: We don't count curl_slist or CURL handle memory as they're
    * managed by libcurl and would require complex introspection */
-  if (rbce) {
+  /* ObjectSpace can inspect this handle while libcurl grows the buffers
+   * without the GVL. Use the last GVL-held snapshot during perform. */
+  if (rbce && rbce->attached_multi &&
+      ((const ruby_curl_multi *)rbce->attached_multi)->perform_active) {
+    size += rbce->gc_accounted_bytes;
+  } else if (rbce) {
     size += rbce->body_buf.cap + rbce->header_buf.cap;
   }
   return size;
